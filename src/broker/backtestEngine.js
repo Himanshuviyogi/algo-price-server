@@ -881,26 +881,29 @@ async function runBacktest(params) {
   }
 
   // ── Trade simulation state ─────────────────────────────────────────────────
-  let inTrade       = false;
-  let entryBar      = -1;
-  let entryClose    = 0;
+  let inTrade    = false;
+  let entryBar   = -1;
+  let entryClose = 0;
 
   // Minimum bars to hold a trade before checking exit (avoids same-bar exit)
   const MIN_HOLD_BARS = interval === 'ONE_DAY' ? 1 : 3;
 
-  const equityCurve  = [];
-  let cumPnl         = 0;
-  let peak           = 0;
-  let maxDrawdown    = 0;
-  let totalTrades    = 0;
-  let winTrades      = 0;
+  const equityCurve      = [];
+  const underlyingCurve  = []; // underlying close at each trade-exit bar
+  const trades           = []; // full trade log
+  const monthlyPnl       = {}; // { 'YYYY-MM': number }
+
+  let cumPnl      = 0;
+  let peak        = 0;
+  let maxDrawdown = 0;
+  let totalTrades = 0;
+  let winTrades   = 0;
 
   // ── Walk forward ──────────────────────────────────────────────────────────
   for (let i = WARMUP; i < candles.length; i++) {
     const candle = candles[i];
 
     if (!inTrade) {
-      // Check entry conditions on bar close
       const entrySignal = _evalConditions(entryConds, cache, i, candle);
       if (entrySignal) {
         inTrade    = true;
@@ -911,12 +914,10 @@ async function runBacktest(params) {
       const barsHeld = i - entryBar;
       if (barsHeld < MIN_HOLD_BARS) continue;
 
-      // Check explicit exit conditions first
       const exitSignal = exitConds.length > 0
         ? _evalConditions(exitConds, cache, i, candle)
         : false;
 
-      // Check SL / target via trade simulation on the bars after entry
       const futureCandles = candles.slice(entryBar + 1, i + 1);
       const { pnl, exitReason } = _simulateTrade({
         legs, action, shares, entryClose, lotSize, slPct: sl, tgtPct: tgt, futureCandles,
@@ -926,15 +927,44 @@ async function runBacktest(params) {
         exitSignal ||
         exitReason === 'target' ||
         exitReason === 'stoploss' ||
-        barsHeld >= _maxHoldBars(interval); // time-based exit
+        barsHeld >= _maxHoldBars(interval);
 
       if (shouldExit) {
-        // Record trade
         inTrade = false;
         totalTrades++;
-        if (pnl > 0) winTrades++;
+        const tradeWin = pnl > 0;
+        if (tradeWin) winTrades++;
         cumPnl += pnl;
+
+        const exitBar    = candles[i];
+        const entryTs    = candles[entryBar].time;
+        const exitTs     = exitBar.time;
+        const roundedPnl = parseFloat(pnl.toFixed(2));
+
         equityCurve.push(parseFloat(cumPnl.toFixed(2)));
+        underlyingCurve.push(parseFloat(exitBar.close.toFixed(2)));
+
+        // ── Per-trade record ───────────────────────────────────────────────
+        trades.push({
+          tradeNo:    totalTrades,
+          entryDate:  new Date(entryTs).toISOString().substring(0, 10),
+          exitDate:   new Date(exitTs).toISOString().substring(0, 10),
+          entryTime:  new Date(entryTs).toISOString().substring(11, 16),
+          exitTime:   new Date(exitTs).toISOString().substring(11, 16),
+          entryPrice: parseFloat(entryClose.toFixed(2)),
+          exitPrice:  parseFloat(exitBar.close.toFixed(2)),
+          pnl:        roundedPnl,
+          cumPnl:     parseFloat(cumPnl.toFixed(2)),
+          exitReason: exitSignal ? 'signal' : exitReason,
+          duration:   barsHeld,
+          result:     tradeWin ? 'win' : (pnl === 0 ? 'breakeven' : 'loss'),
+        });
+
+        // ── Monthly P&L bucket ─────────────────────────────────────────────
+        const month = new Date(exitTs).toISOString().substring(0, 7); // 'YYYY-MM'
+        monthlyPnl[month] = parseFloat(
+          ((monthlyPnl[month] || 0) + roundedPnl).toFixed(2)
+        );
 
         // Update max drawdown
         if (cumPnl > peak) peak = cumPnl;
@@ -944,31 +974,95 @@ async function runBacktest(params) {
     }
   }
 
+  // ── Aggregate analytics ────────────────────────────────────────────────────
   const winRate = totalTrades > 0 ? (winTrades / totalTrades) * 100 : 0;
 
-  // Fill equity curve with at least 2 points so the Flutter chart can render
-  if (equityCurve.length === 0) equityCurve.push(0, 0);
-  if (equityCurve.length === 1) equityCurve.push(equityCurve[0]);
+  // Fill equity curve with at least 2 points
+  if (equityCurve.length === 0) { equityCurve.push(0, 0); underlyingCurve.push(0, 0); }
+  if (equityCurve.length === 1) { equityCurve.push(equityCurve[0]); underlyingCurve.push(underlyingCurve[0]); }
+
+  // Winning / losing days (unique exit dates)
+  const dayPnlMap = {};
+  for (const t of trades) {
+    dayPnlMap[t.exitDate] = (dayPnlMap[t.exitDate] || 0) + t.pnl;
+  }
+  const dayPnls     = Object.values(dayPnlMap);
+  const winningDays = dayPnls.filter(p => p > 0).length;
+  const losingDays  = dayPnls.filter(p => p < 0).length;
+
+  // Win / loss streaks
+  let winStreak = 0, curWin = 0;
+  let lossStreak = 0, curLoss = 0;
+  for (const t of trades) {
+    if (t.result === 'win')  { curWin++;  curLoss = 0; winStreak  = Math.max(winStreak,  curWin);  }
+    else                     { curLoss++; curWin  = 0; lossStreak = Math.max(lossStreak, curLoss); }
+  }
+
+  // Max time to recover (in bars)
+  let peakForRecover = 0, recoverStart = 0, maxRecover = 0;
+  for (let i = 0; i < equityCurve.length; i++) {
+    if (equityCurve[i] >= peakForRecover) { peakForRecover = equityCurve[i]; recoverStart = i; }
+    else maxRecover = Math.max(maxRecover, i - recoverStart);
+  }
+
+  // Booked profit / loss, max profit/loss day, averages
+  const tradePnls   = trades.map(t => t.pnl);
+  const winPnls     = tradePnls.filter(p => p > 0);
+  const lossPnls    = tradePnls.filter(p => p < 0);
+  const bookedProfit = winPnls.reduce((a, b) => a + b, 0);
+  const bookedLoss   = lossPnls.reduce((a, b) => a + b, 0);
+  const maxProfitDay = winPnls.length  ? Math.max(...winPnls)  : 0;
+  const maxLossDay   = lossPnls.length ? Math.min(...lossPnls) : 0;
+  const avgProfitWinDays = winPnls.length  ? bookedProfit / winPnls.length   : 0;
+  const avgLossLoseDays  = lossPnls.length ? bookedLoss   / lossPnls.length  : 0;
+
+  // Calmar ratio (annualised return / max drawdown)
+  const bars        = equityCurve.length || 1;
+  const annReturn   = cumPnl * (252 / bars);
+  const calmar      = maxDrawdown > 0 ? Math.abs(annReturn / maxDrawdown) : 0;
 
   const { fromdate, todate } = _dateRange(interval);
 
   console.log(
     `[Backtest] Done — ${totalTrades} trades, winRate=${winRate.toFixed(1)}%, ` +
-    `PnL=₹${cumPnl.toFixed(0)}, maxDD=₹${maxDrawdown.toFixed(0)}`
+    `PnL=₹${cumPnl.toFixed(0)}, maxDD=₹${maxDrawdown.toFixed(0)}, calmar=${calmar.toFixed(2)}`
   );
 
   return {
+    // ── Core ──────────────────────────────────────────────────────────────
     totalPnl:    parseFloat(cumPnl.toFixed(2)),
     totalTrades,
     winTrades,
     maxDrawdown: parseFloat(maxDrawdown.toFixed(2)),
     winRate:     parseFloat(winRate.toFixed(2)),
     equityCurve,
+    underlyingCurve,
     interval,
     candleCount: candles.length,
     fromDate:    fromdate,
     toDate:      todate,
     source:      'angel_one',
+
+    // ── Extended analytics ────────────────────────────────────────────────
+    calmar:           parseFloat(calmar.toFixed(2)),
+    signals:          totalTrades,
+    winningDays,
+    losingDays,
+    winStreak,
+    lossStreak,
+    maxTimeToRecover: maxRecover,
+    bookedProfit:     parseFloat(bookedProfit.toFixed(2)),
+    bookedLoss:       parseFloat(bookedLoss.toFixed(2)),
+    maxProfitDay:     parseFloat(maxProfitDay.toFixed(2)),
+    maxLossDay:       parseFloat(maxLossDay.toFixed(2)),
+    avgProfitWinDays: parseFloat(avgProfitWinDays.toFixed(2)),
+    avgLossLoseDays:  parseFloat(avgLossLoseDays.toFixed(2)),
+
+    // ── Trade log ─────────────────────────────────────────────────────────
+    trades,
+
+    // ── Monthly P&L ───────────────────────────────────────────────────────
+    monthlyPnl,
   };
 }
 
