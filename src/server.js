@@ -620,13 +620,16 @@ app.post('/backtest', async (req, res) => {
 const orderExecutor = require('./broker/orderExecutor');
 
 // POST /place-order
-// Body: { userId, symbol, exchange, action, orderType, quantity, price, triggerPrice, signalId }
+// Body: { userId, symbol, exchange, action, orderType, quantity, price,
+//         triggerPrice, signalId, productType, validity, paperTrade }
 app.post('/place-order', requireAuth(), async (req, res) => {
   try {
     const {
       userId, symbol, exchange, action, orderType,
       quantity, price, triggerPrice = 0, signalId = null,
       paperTrade = false,
+      productType = 'MIS',   // CNC | MIS | NRML — forwarded to Angel One
+      validity    = 'DAY',   // DAY | IOC
     } = req.body;
 
     if (!userId || !symbol || !exchange || !action || !orderType || !quantity) {
@@ -640,6 +643,7 @@ app.post('/place-order', requireAuth(), async (req, res) => {
       symbol, exchange, action, orderType,
       quantity, price, triggerPrice,
       userId, signalId, paperTrade,
+      productType, validity,
     });
 
     res.json(result);

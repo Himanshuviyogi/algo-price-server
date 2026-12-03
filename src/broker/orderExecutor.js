@@ -22,7 +22,8 @@
 const axios      = require('axios');
 const speakeasy  = require('speakeasy');
 const admin      = require('firebase-admin');
-const riskManager = require('./riskManager');
+const riskManager  = require('./riskManager');
+const { findToken } = require('./scripMaster');
 
 // ── Base URL ──────────────────────────────────────────────────────────────────
 
@@ -285,6 +286,9 @@ function _db() {
  * @param {number} [opts.triggerPrice]
  * @param {string} opts.userId        - Firebase UID (used to look up credentials)
  * @param {string} [opts.signalId]
+ * @param {string} [opts.productType] - "CNC" | "MIS" | "NRML" | "INTRADAY"
+ *                                      Angel One accepts both "MIS" and "INTRADAY" for intraday.
+ * @param {string} [opts.validity]    - "DAY" | "IOC"
  *
  * @returns {{ success, angelOrderId, firestoreOrderId }}
  */
@@ -298,7 +302,9 @@ async function placeOrder({
   triggerPrice = 0,
   userId,
   signalId = null,
-  paperTrade = false,    // caller can force paper mode per-order
+  paperTrade  = false,    // caller can force paper mode per-order
+  productType = 'MIS',    // default intraday; callers should always pass this explicitly
+  validity    = 'DAY',
 }) {
   if (!symbol || !exchange || !action || !orderType || !quantity || !userId) {
     throw new Error('placeOrder: missing required fields');
@@ -306,6 +312,17 @@ async function placeOrder({
   if (!['BUY', 'SELL'].includes(action.toUpperCase())) {
     throw new Error(`placeOrder: invalid action "${action}"`);
   }
+
+  // Normalise productType: Flutter/Functions may pass 'MIS', 'CNC', 'NRML'.
+  // Angel One accepts 'INTRADAY' as an alias for 'MIS' — we normalise here.
+  const normProduct = (() => {
+    const p = (productType ?? 'MIS').toUpperCase();
+    if (p === 'MIS' || p === 'INTRADAY') return 'INTRADAY';
+    if (p === 'CNC')  return 'DELIVERY';
+    if (p === 'NRML') return 'CARRYFORWARD';
+    return p; // pass through unknown values so Angel One can reject with a clear error
+  })();
+  const normValidity = (validity ?? 'DAY').toUpperCase();
 
   // ── Risk check ───────────────────────────────────────────────────────────
   const risk = await riskManager.checkOrderAllowed({ userId, symbol, action, quantity, price });
@@ -321,7 +338,8 @@ async function placeOrder({
       quantity:         Number(quantity),
       price:            Number(price ?? 0),
       trigger_price:    Number(triggerPrice ?? 0),
-      product:          'INTRADAY',
+      product:          normProduct,
+      validity:         normValidity,
       angel_order_id:   null,
       status:           'rejected',
       rejection_reason: risk.reason,
@@ -344,7 +362,8 @@ async function placeOrder({
     quantity:         Number(quantity),
     price:            Number(price ?? 0),
     trigger_price:    Number(triggerPrice ?? 0),
-    product:          'INTRADAY',
+    product:          normProduct,
+    validity:         normValidity,
     angel_order_id:   null,
     status:           'pending',
     rejection_reason: null,
@@ -376,21 +395,42 @@ async function placeOrder({
     }
     // ─────────────────────────────────────────────────────────────────────
 
+    // ── Resolve instrument token ──────────────────────────────────────────
+    // Angel One rejects orders without a valid symboltoken.
+    // findToken() looks up the numeric token from the daily ScripMaster file.
+    const symbolToken = await findToken(symbol.toUpperCase(), exchange.toUpperCase());
+    if (!symbolToken) {
+      const tokenErr = `No instrument token found for ${symbol} on ${exchange}. ` +
+        'Ensure the symbol is in the ScripMaster and try again.';
+      await orderRef.update({
+        status:           'rejected',
+        rejection_reason: tokenErr,
+        updated_at:       admin.firestore.Timestamp.fromDate(new Date()),
+      });
+      console.error(`[OrderExecutor] ❌ Token lookup failed for ${symbol}/${exchange} (user ${userId})`);
+      throw new Error(tokenErr);
+    }
+
     const payload = {
       variety:         'NORMAL',
       tradingsymbol:   symbol.toUpperCase(),
-      symboltoken:     '',
+      symboltoken:     String(symbolToken),
       transactiontype: action.toUpperCase(),
       exchange:        exchange.toUpperCase(),
       ordertype:       orderType.toUpperCase(),
-      producttype:     'INTRADAY',
-      duration:        'DAY',
+      producttype:     normProduct,
+      duration:        normValidity,
       price:           String(price ?? 0),
       squareoff:       '0',
       stoploss:        '0',
       quantity:        String(quantity),
       triggerprice:    String(triggerPrice ?? 0),
     };
+
+    console.log(
+      `[OrderExecutor] Placing order: ${action} ${quantity}×${symbol} ` +
+      `(token=${symbolToken}) @ ₹${price} | ${normProduct} ${normValidity} | user=${userId}`
+    );
 
     const res = await _requestForUser(
       userId, 'POST', '/rest/secure/angelbroking/order/v1/placeOrder', payload
@@ -401,12 +441,14 @@ async function placeOrder({
     await orderRef.update({
       angel_order_id: angelOrderId,
       status:         'open',
+      symbol_token:   String(symbolToken),
       updated_at:     admin.firestore.Timestamp.fromDate(new Date()),
     });
 
     console.log(
       `[OrderExecutor] ✅ Order placed for user ${userId}: ` +
-      `${action} ${quantity} ${symbol} — angelId=${angelOrderId} firestoreId=${firestoreOrderId}`
+      `${action} ${quantity}×${symbol} (token=${symbolToken}) @ ₹${price} ` +
+      `${normProduct}/${normValidity} — angelId=${angelOrderId} firestoreId=${firestoreOrderId}`
     );
 
     return { success: true, angelOrderId, firestoreOrderId };
