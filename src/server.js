@@ -853,12 +853,21 @@ app.post('/broker/verify', async (req, res) => {
     }
 
     const creds = credsDoc.data();
-    const { client_id, api_key, totp_secret, pin } = creds;
+    const { client_id, totp_secret, pin } = creds;
 
-    if (!client_id || !api_key || !totp_secret || !pin) {
+    if (!client_id || !totp_secret || !pin) {
       return res.status(400).json({
         success: false,
-        error: 'Incomplete credentials — client_id, api_key, totp_secret, and pin are required.',
+        error: 'Incomplete credentials — client_id, totp_secret, and pin are required.',
+      });
+    }
+
+    // Use the platform's API key — users no longer need their own SmartAPI app.
+    const api_key = config.angel.apiKey;
+    if (!api_key) {
+      return res.status(500).json({
+        success: false,
+        error: 'Server configuration error: platform API key not set.',
       });
     }
 

@@ -57,14 +57,20 @@ async function _getUserCredentials(userId) {
   if (!doc.exists) return null;
 
   const d = doc.data();
-  const { client_id, api_key, totp_secret, pin } = d;
+  const { client_id, totp_secret, pin } = d;
 
-  if (!client_id || !api_key || !totp_secret || !pin) {
+  // api_key is no longer stored per-user — the platform's key from config is used instead.
+  if (!client_id || !totp_secret || !pin) {
     console.warn(`[OrderExecutor] Incomplete broker credentials for user ${userId}`);
     return null;
   }
 
-  return { clientId: client_id, apiKey: api_key, totpSecret: totp_secret, pin };
+  return {
+    clientId:   client_id,
+    apiKey:     require('../config').angel.apiKey, // platform-level key
+    totpSecret: totp_secret,
+    pin,
+  };
 }
 
 // ── _loginUser ────────────────────────────────────────────────────────────────
