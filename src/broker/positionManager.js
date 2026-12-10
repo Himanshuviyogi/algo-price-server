@@ -143,10 +143,63 @@ async function syncPositions(userId) {
     return { synced: 0, open: 0, closed: 0 };
   }
 
-  const db    = admin.firestore();
-  const batch = db.batch();
-  const now   = admin.firestore.Timestamp.fromDate(new Date());
+  const db  = admin.firestore();
+  const now = admin.firestore.Timestamp.fromDate(new Date());
 
+  // ── Fetch existing position docs in one round-trip ────────────────────────
+  // We need to know: existing opened_at (to preserve on merge), existing
+  // order_id / signal_id / strategy_id (to preserve if already set), and
+  // whether the doc was previously 'open' (to stamp closed_at on transition).
+  const docIds = rawPositions.map(p => {
+    const symbol   = (p.tradingsymbol || '').toUpperCase();
+    const exchange = (p.exchange      || '').toUpperCase();
+    return `${userId}_${symbol}_${exchange}`;
+  }).filter(Boolean);
+
+  // Firestore getAll supports up to 500 refs — batch if needed (unlikely for
+  // a retail trader with <50 open positions at once).
+  const existingMap = new Map();
+  const CHUNK = 500;
+  for (let i = 0; i < docIds.length; i += CHUNK) {
+    const chunk = docIds.slice(i, i + CHUNK);
+    const refs  = chunk.map(id => db.collection('positions').doc(id));
+    const snaps = await db.getAll(...refs);
+    for (const snap of snaps) {
+      if (snap.exists) existingMap.set(snap.id, snap.data());
+    }
+  }
+
+  // ── Also look up the most recent entry order for each symbol ──────────────
+  // This lets us stamp order_id / signal_id / strategy_id on new position docs.
+  // We query the last 'complete' entry order per symbol for this user.
+  const symbolSet = [...new Set(rawPositions.map(p => (p.tradingsymbol || '').toUpperCase()).filter(Boolean))];
+  const orderMap  = new Map(); // symbol → { order_id, signal_id, strategy_id }
+
+  for (const sym of symbolSet) {
+    try {
+      const orderSnap = await db.collection('orders')
+        .where('user_id',    '==', userId)
+        .where('symbol',     '==', sym)
+        .where('order_role', 'in', ['entry', 'bracket_sl', 'bracket_target'])
+        .where('status',     '==', 'complete')
+        .orderBy('placed_at', 'desc')
+        .limit(1)
+        .get();
+
+      if (!orderSnap.empty) {
+        const od = orderSnap.docs[0].data();
+        orderMap.set(sym, {
+          order_id:    orderSnap.docs[0].id,
+          signal_id:   od.signal_id   || od.strategy_id || '',
+          strategy_id: od.strategy_id || od.signal_id   || '',
+        });
+      }
+    } catch (_) {
+      // Non-fatal — order linkage is best-effort
+    }
+  }
+
+  const batch = db.batch();
   let openCount   = 0;
   let closedCount = 0;
 
@@ -162,21 +215,39 @@ async function syncPositions(userId) {
     const action   = (p.transactiontype || 'BUY').toUpperCase();
 
     // P&L: BUY side = (ltp - avg) * qty; SELL side = (avg - ltp) * qty
-    const qty     = Math.abs(netQty);
-    const pnl     = action === 'SELL'
+    const qty    = Math.abs(netQty);
+    const pnl    = action === 'SELL'
       ? (avgPrice - ltp) * qty
       : (ltp - avgPrice) * qty;
 
-    const costBasis   = avgPrice * qty;
-    const pnlPercent  = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+    const costBasis  = avgPrice * qty;
+    const pnlPercent = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
 
-    const status = netQty === 0 ? 'closed' : 'open';
-    if (status === 'open')   openCount++;
-    if (status === 'closed') closedCount++;
+    const newStatus  = netQty === 0 ? 'closed' : 'open';
+    const existing   = existingMap.get(`${userId}_${symbol}_${exchange}`);
+    const prevStatus = existing?.status ?? null;
 
-    // Deterministic doc ID — one doc per symbol+exchange per user
+    if (newStatus === 'open')   openCount++;
+    if (newStatus === 'closed') closedCount++;
+
     const docId = `${userId}_${symbol}_${exchange}`;
     const ref   = db.collection('positions').doc(docId);
+
+    // ── Resolve order linkage ───────────────────────────────────────────────
+    // Prefer existing values on the doc (preserve linkage already set).
+    const orderInfo = orderMap.get(symbol) ?? {};
+    const orderId    = existing?.order_id    || orderInfo.order_id    || '';
+    const signalId   = existing?.signal_id   || orderInfo.signal_id   || '';
+    const strategyId = existing?.strategy_id || orderInfo.strategy_id || '';
+
+    // ── Timestamps ─────────────────────────────────────────────────────────
+    // opened_at: preserve if already set, otherwise stamp now
+    const openedAt  = existing?.opened_at ?? now;
+
+    // closed_at: stamp when transitioning open→closed for the first time
+    const closedAt  = newStatus === 'closed'
+      ? (existing?.closed_at ?? (prevStatus === 'open' ? now : now))
+      : null;
 
     const doc = {
       user_id:       userId,
@@ -188,22 +259,17 @@ async function syncPositions(userId) {
       current_price: ltp,
       pnl:           parseFloat(pnl.toFixed(2)),
       pnl_percent:   parseFloat(pnlPercent.toFixed(2)),
-      status,
+      status:        newStatus,
       product:       (p.producttype || 'INTRADAY').toUpperCase(),
+      order_id:      orderId,
+      signal_id:     signalId,
+      strategy_id:   strategyId,
+      opened_at:     openedAt,
       updated_at:    now,
+      ...(closedAt !== null && { closed_at: closedAt }),
     };
 
-    // Set opened_at only on create (merge preserves existing value)
-    batch.set(ref, {
-      ...doc,
-      // opened_at is preserved on merge — only written on first create
-    }, { merge: true });
-
-    // Ensure opened_at is set on first write via a separate conditional update
-    // (batch.set with merge won't overwrite an existing field)
-    // We handle this by always including it but Firestore merge ignores existing.
-    // For new docs, we need it present — use a sentinel.
-    batch.set(ref, { opened_at: now }, { merge: true }); // no-op if already set
+    batch.set(ref, doc, { merge: true });
   }
 
   await batch.commit();
