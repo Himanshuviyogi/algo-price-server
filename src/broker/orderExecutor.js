@@ -42,10 +42,28 @@ const SESSION_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
  * Fetch the user's Angel One credentials from Firestore.
  * Returns null if not found or incomplete.
  *
+ * Special case: userId === '__owner_test__' bypasses Firestore and uses
+ * the server's own env-var credentials. Used only by test-order.js.
+ *
  * @param {string} userId
  * @returns {Promise<{clientId, apiKey, totpSecret, pin} | null>}
  */
 async function _getUserCredentials(userId) {
+  // ── Test bypass — uses owner env credentials, never hits Firestore ────────
+  if (userId === '__owner_test__') {
+    const cfg = require('../config').angel;
+    if (!cfg.clientId || !cfg.totpSecret || !cfg.password) {
+      console.warn('[OrderExecutor] __owner_test__: missing env credentials');
+      return null;
+    }
+    return {
+      clientId:   cfg.clientId,
+      apiKey:     cfg.apiKey,
+      totpSecret: cfg.totpSecret,
+      pin:        cfg.password,
+    };
+  }
+
   const db = admin.firestore();
   const doc = await db
     .collection('users')
