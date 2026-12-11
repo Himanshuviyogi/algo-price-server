@@ -622,7 +622,7 @@ const orderExecutor = require('./broker/orderExecutor');
 // POST /place-order
 // Body: { userId, symbol, exchange, action, orderType, quantity, price,
 //         triggerPrice, signalId, productType, validity, paperTrade }
-app.post('/place-order', async (req, res) => { // AUTH TEMPORARILY REMOVED FOR TESTING
+app.post('/place-order', requireAuth(), async (req, res) => {
   try {
     const {
       userId, symbol, exchange, action, orderType,
