@@ -1295,6 +1295,28 @@ setInterval(async () => {
   }
 }, 60_000); // check every minute, runs once per day at 00:05 IST
 
+// ── Daily ScripMaster refresh ─────────────────────────────────────────────────
+// AngelOne updates the ScripMaster file every day with new tokens.
+// Refresh at 08:45 IST (03:15 UTC) — 30 minutes before market open — so
+// tokens are always current when the first order of the day is placed.
+
+setInterval(async () => {
+  const now     = new Date();
+  const utcHour = now.getUTCHours();
+  const utcMin  = now.getUTCMinutes();
+  if (utcHour !== 3 || utcMin > 20) return; // 03:15–03:20 UTC = 08:45–08:50 IST
+  try {
+    const { loadScripMaster } = require('./broker/scripMaster');
+    // Force re-download by clearing the cache date
+    // loadScripMaster checks today's date — calling it here forces a fresh download
+    // since it sets _cacheDate to today, resetting stale yesterday's cache.
+    await loadScripMaster();
+    console.log('[ScripMaster] 🔄 Daily refresh completed at market pre-open.');
+  } catch (err) {
+    console.error('[ScripMaster] Daily refresh failed:', err.message);
+  }
+}, 60_000); // runs every minute, acts only in the target window
+
 // ── Broker connection ─────────────────────────────────────────────────────────
 
 async function startBroker() {
@@ -1374,6 +1396,16 @@ async function main() {
 
   // Load instrument tokens from Firestore (falls back to hardcoded if unavailable)
   await loadFromFirestore();
+
+  // Pre-warm ScripMaster so the first order doesn't wait for a 30s download
+  // and tokens are always from today's file (they change daily).
+  try {
+    const { loadScripMaster } = require('./broker/scripMaster');
+    await loadScripMaster();
+    console.log('[Server] ScripMaster pre-warmed successfully.');
+  } catch (err) {
+    console.warn('[Server] ScripMaster pre-warm failed (non-fatal):', err.message);
+  }
 
   server.listen(config.server.port, () => {
     console.log(`[Server] Algo Trading Price Server running on port ${config.server.port}`);
