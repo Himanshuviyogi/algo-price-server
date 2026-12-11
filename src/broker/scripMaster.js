@@ -88,17 +88,49 @@ async function searchInstruments(query, options = {}) {
 
 /**
  * Find the exact token for a symbol on a given exchange.
- * @param {string} symbol - exact symbol string e.g. 'NIFTY29MAY2523500CE'
- * @param {string} exchange - 'NFO'|'NSE'|'MCX' etc.
+ *
+ * Tries multiple symbol forms so callers don't need to know the exact
+ * AngelOne suffix convention:
+ *   1. Exact match          → "SBIN-EQ"
+ *   2. With -EQ appended    → tries "SBIN" → "SBIN-EQ"
+ *   3. Without -EQ stripped → tries "SBIN-EQ" → "SBIN"
+ *
+ * @param {string} symbol - symbol string e.g. 'SBIN' or 'SBIN-EQ' or 'NIFTY29MAY2523500CE'
+ * @param {string} exchange - 'NFO'|'NSE'|'BSE'|'MCX' etc.
  * @returns {Promise<string|null>} token or null
  */
 async function findToken(symbol, exchange) {
   const data = await loadScripMaster();
-  const sym = symbol.toUpperCase();
-  const item = data.find(
-    d => d.symbol && d.symbol.toUpperCase() === sym && d.exch_seg === exchange
-  );
-  return item ? item.token : null;
+  const sym  = symbol.toUpperCase().trim();
+  const exch = exchange.toUpperCase().trim();
+
+  // 1. Exact match
+  let item = data.find(d => d.symbol?.toUpperCase() === sym && d.exch_seg === exch);
+  if (item) return item.token;
+
+  // 2. Try appending -EQ (plain NSE equity → AngelOne form)
+  if (exch === 'NSE' && !sym.endsWith('-EQ')) {
+    const withEq = `${sym}-EQ`;
+    item = data.find(d => d.symbol?.toUpperCase() === withEq && d.exch_seg === exch);
+    if (item) return item.token;
+  }
+
+  // 3. Try stripping -EQ suffix (caller passed full form but ScripMaster has plain form)
+  if (sym.endsWith('-EQ')) {
+    const withoutEq = sym.slice(0, -3);
+    item = data.find(d => d.symbol?.toUpperCase() === withoutEq && d.exch_seg === exch);
+    if (item) return item.token;
+  }
+
+  // 4. BSE equity — try with -A or -B suffix (BSE group)
+  if (exch === 'BSE' && !sym.includes('-')) {
+    for (const suffix of ['-A', '-B', '-EQ']) {
+      item = data.find(d => d.symbol?.toUpperCase() === `${sym}${suffix}` && d.exch_seg === exch);
+      if (item) return item.token;
+    }
+  }
+
+  return null;
 }
 
 /**
