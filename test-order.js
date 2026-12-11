@@ -55,7 +55,7 @@ async function main() {
     const res = await axios.post(`${SERVER}/place-order`, {
       userId:      '__owner_test__',
       strategyId:  'test_script',
-      symbol:      'RELIANCE',      // plain symbol — ScripMaster will auto-resolve to RELIANCE-EQ
+      symbol:      'TCS',
       exchange:    'NSE',
       action:      'BUY',
       orderType:   'LIMIT',
