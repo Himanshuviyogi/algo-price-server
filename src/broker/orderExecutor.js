@@ -248,8 +248,9 @@ async function _requestForUser(userId, method, path, data = null) {
     const res = await axios(_makeOpts(session));
     return _handleResponse(res);
   } catch (err) {
-    if (err.response?.status === 401) {
-      console.warn(`[OrderExecutor] HTTP 401 for user ${userId} — refreshing session...`);
+    // Both 401 and 403 indicate an expired/invalid JWT from Angel One
+    if (err.response?.status === 401 || err.response?.status === 403) {
+      console.warn(`[OrderExecutor] HTTP ${err.response.status} for user ${userId} — refreshing session...`);
       _invalidateSession(userId);
       session = await _getSessionForUser(userId);
       const retryRes = await axios(_makeOpts(session));
