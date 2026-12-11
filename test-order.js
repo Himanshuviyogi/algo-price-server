@@ -55,7 +55,7 @@ async function main() {
     const res = await axios.post(`${SERVER}/place-order`, {
       userId:      '__owner_test__',
       strategyId:  'test_script',
-      symbol:      'SBIN',
+      symbol:      'SBIN-EQ',       // full NSE equity symbol with -EQ suffix
       exchange:    'NSE',
       action:      'BUY',
       orderType:   'LIMIT',
