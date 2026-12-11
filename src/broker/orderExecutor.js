@@ -423,8 +423,8 @@ async function placeOrder({
     // ── Resolve instrument token ──────────────────────────────────────────
     // Angel One rejects orders without a valid symboltoken.
     // findToken() looks up the numeric token from the daily ScripMaster file.
-    const symbolToken = await findToken(symbol.toUpperCase(), exchange.toUpperCase());
-    if (!symbolToken) {
+    const result = await findToken(symbol.toUpperCase(), exchange.toUpperCase());
+    if (!result) {
       const tokenErr = `No instrument token found for ${symbol} on ${exchange}. ` +
         'Ensure the symbol is in the ScripMaster and try again.';
       await orderRef.update({
@@ -436,9 +436,12 @@ async function placeOrder({
       throw new Error(tokenErr);
     }
 
+    const symbolToken    = result.token;
+    const tradingSymbol  = result.tradingSymbol; // canonical AngelOne symbol e.g. RELIANCE-EQ
+
     const payload = {
       variety:         'NORMAL',
-      tradingsymbol:   symbol.toUpperCase(),
+      tradingsymbol:   tradingSymbol,            // must match the ScripMaster symbol exactly
       symboltoken:     String(symbolToken),
       transactiontype: action.toUpperCase(),
       exchange:        exchange.toUpperCase(),
@@ -453,7 +456,7 @@ async function placeOrder({
     };
 
     console.log(
-      `[OrderExecutor] Placing order: ${action} ${quantity}×${symbol} ` +
+      `[OrderExecutor] Placing order: ${action} ${quantity}×${tradingSymbol} ` +
       `(token=${symbolToken}) @ ₹${price} | ${normProduct} ${normValidity} | user=${userId}`
     );
 

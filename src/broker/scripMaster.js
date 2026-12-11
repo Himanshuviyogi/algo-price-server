@@ -106,27 +106,27 @@ async function findToken(symbol, exchange) {
 
   // 1. Exact match
   let item = data.find(d => d.symbol?.toUpperCase() === sym && d.exch_seg === exch);
-  if (item) return item.token;
+  if (item) return { token: item.token, tradingSymbol: item.symbol };
 
   // 2. Try appending -EQ (plain NSE equity → AngelOne form)
   if (exch === 'NSE' && !sym.endsWith('-EQ')) {
     const withEq = `${sym}-EQ`;
     item = data.find(d => d.symbol?.toUpperCase() === withEq && d.exch_seg === exch);
-    if (item) return item.token;
+    if (item) return { token: item.token, tradingSymbol: item.symbol };
   }
 
   // 3. Try stripping -EQ suffix (caller passed full form but ScripMaster has plain form)
   if (sym.endsWith('-EQ')) {
     const withoutEq = sym.slice(0, -3);
     item = data.find(d => d.symbol?.toUpperCase() === withoutEq && d.exch_seg === exch);
-    if (item) return item.token;
+    if (item) return { token: item.token, tradingSymbol: item.symbol };
   }
 
   // 4. BSE equity — try with -A or -B suffix (BSE group)
   if (exch === 'BSE' && !sym.includes('-')) {
     for (const suffix of ['-A', '-B', '-EQ']) {
       item = data.find(d => d.symbol?.toUpperCase() === `${sym}${suffix}` && d.exch_seg === exch);
-      if (item) return item.token;
+      if (item) return { token: item.token, tradingSymbol: item.symbol };
     }
   }
 
