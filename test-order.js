@@ -52,6 +52,7 @@ async function main() {
   console.log('[2/4] Calling POST /place-order on price server...\n');
   let result;
   try {
+    const serviceSecret = process.env.PRICE_SERVER_SECRET || '';
     const res = await axios.post(`${SERVER}/place-order`, {
       userId:      '__owner_test__',
       strategyId:  'test_script',
@@ -64,7 +65,10 @@ async function main() {
       productType: 'MIS',
       validity:    'DAY',
       paperTrade:  false,
-    }, { timeout: 25000 });
+    }, {
+      headers: { 'x-service-secret': serviceSecret },
+      timeout: 25000,
+    });
     result = res.data;
   } catch (err) {
     const body = err.response?.data;
