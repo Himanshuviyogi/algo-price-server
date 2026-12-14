@@ -233,9 +233,14 @@ async function _requestForUser(userId, method, path, data = null) {
   };
 
   const _handleResponse = async (res, isRetry = false) => {
-    if (res.data?.status === false) {
+    // Failure shapes: Angel One uses "status":false on most endpoints but
+    // "success":false (+ errorCode/message) on order endpoints — honor both.
+    const failed =
+      res.data?.status === false ||
+      res.data?.success === false;
+    if (failed) {
       const errMsg  = res.data?.message  || 'Angel One API error';
-      const errCode = res.data?.errorcode || '';
+      const errCode = res.data?.errorcode || res.data?.errorCode || '';
 
       const isExpired =
         errCode === 'AG8001' ||
@@ -502,9 +507,18 @@ async function placeOrder({
     const angelHttpStatus = placeRes?.status ?? null;
     const angelContentType = placeRes?.headers?.['content-type'] ?? '';
 
-    if (body?.status === false) {
-      const msg = body?.message || 'Angel One API error';
-      throw new Error(`Angel One error [${body?.errorcode || ''}]: ${msg}`);
+    // Angel One placement signals failure via EITHER "status":false OR
+    // "success":false (errorCode/message/data:"" — e.g. AG7002 IP rejections).
+    // Treat both shapes as hard failures so rejections are surfaced, not
+    // swallowed into phantom success-without-orderid orders.
+    const angelFailed =
+      body?.status === false ||
+      body?.success === false ||
+      (body?.errorCode != null && body?.orderid == null && body?.data?.orderid == null);
+    if (angelFailed) {
+      const code = body?.errorCode ?? body?.errorcode ?? '';
+      const msg  = body?.message || 'Angel One API error';
+      throw new Error(`Angel One error [${code}]: ${msg}`);
     }
 
     // Order-id extraction — probe every known Angel One response shape.
