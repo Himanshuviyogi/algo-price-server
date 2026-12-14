@@ -77,20 +77,27 @@ async function _getUserCredentials(userId) {
   if (!doc.exists) return null;
 
   const d = doc.data();
-  const { client_id, totp_secret, pin } = d;
+  const { client_id, api_key, totp_secret, pin } = d;
 
-  // api_key is no longer stored per-user — the platform's key from config is used instead.
+  // api_key is OPTIONAL per user: when present it is the user's own SmartAPI
+  // app key — required for Angel One to authorize orders in that user's
+  // account (the platform key only executes for its owner account; other
+  // clients get AG7002). Falls back to the platform key so the owner demo
+  // path keeps working without a stored key.
+  const userApiKey = api_key && String(api_key).trim() ? String(api_key).trim() : null;
+
   if (!client_id || !totp_secret || !pin) {
     console.warn(`[OrderExecutor] Incomplete broker credentials for user ${userId}`);
     return null;
   }
 
   return {
-    clientId:   client_id,
-    apiKey:     require('../config').angel.apiKey, // platform-level key
-    totpSecret: totp_secret,
+    clientId:    client_id,
+    apiKey:      userApiKey ?? require('../config').angel.apiKey,
+    apiKeySource: userApiKey ? 'user_app' : 'platform',
+    totpSecret:  totp_secret,
     pin,
-    credSource: 'firestore',
+    credSource:  'firestore',
   };
 }
 
@@ -152,11 +159,11 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }) {
  * @returns {Promise<{ authToken: string, apiKey: string }>}
  */
 // Credential fingerprint — detects broker credential swaps (different client
-// id, changed MPIN/TOTP) so a cached session is never reused for an account
-// the user has since disconnected or replaced.
+// id, changed MPIN/TOTP, or a newly added per-user API key) so a cached
+// session is never reused for credentials the user has since replaced.
 const _credsFingerprint = (c) => crypto
   .createHash('sha256')
-  .update(`${c.clientId}|${c.pin}|${c.totpSecret}`)
+  .update(`${c.clientId}|${c.pin}|${c.totpSecret}|${c.apiKey}`)
   .digest('hex')
   .slice(0, 16);
 
