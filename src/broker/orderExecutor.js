@@ -20,6 +20,7 @@
  */
 
 const axios      = require('axios');
+const crypto     = require('crypto');
 const speakeasy  = require('speakeasy');
 const admin      = require('firebase-admin');
 const riskManager  = require('./riskManager');
@@ -150,22 +151,35 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }) {
  * @param {string} userId
  * @returns {Promise<{ authToken: string, apiKey: string }>}
  */
-async function _getSessionForUser(userId) {
-  const cached = _sessionCache.get(userId);
-  if (cached && Date.now() < cached.expiresAt) {
-    return {
-      authToken:  cached.authToken,
-      apiKey:     cached.apiKey,
-      credSource: cached.credSource ?? null,
-    };
-  }
+// Credential fingerprint — detects broker credential swaps (different client
+// id, changed MPIN/TOTP) so a cached session is never reused for an account
+// the user has since disconnected or replaced.
+const _credsFingerprint = (c) => crypto
+  .createHash('sha256')
+  .update(`${c.clientId}|${c.pin}|${c.totpSecret}`)
+  .digest('hex')
+  .slice(0, 16);
 
+async function _getSessionForUser(userId) {
+  // Always resolve credentials first — Firestore read per placement is cheap
+  // and guarantees an updated broker doc (new account / rotated pin) takes
+  // effect on the very next order instead of after the 3h TTL.
   const creds = await _getUserCredentials(userId);
   if (!creds) {
     throw new Error(
       `No broker credentials found for user ${userId}. ` +
       `Please connect your Angel One account in the app.`
     );
+  }
+  const fp = _credsFingerprint(creds);
+
+  const cached = _sessionCache.get(userId);
+  if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
+    return {
+      authToken:  cached.authToken,
+      apiKey:     cached.apiKey,
+      credSource: cached.credSource ?? null,
+    };
   }
 
   const session = await _loginUser(creds);
@@ -174,10 +188,15 @@ async function _getSessionForUser(userId) {
     authToken:  session.authToken,
     apiKey:     creds.apiKey,
     credSource: creds.credSource ?? null,
+    credsHash:  fp,
+    clientId:   creds.clientId,
     expiresAt:  Date.now() + SESSION_TTL_MS,
   });
 
-  console.log(`[OrderExecutor] ✅ Session created for user ${userId} (source: ${creds.credSource ?? '?'})`);
+  console.log(
+    `[OrderExecutor] ✅ Session ${cached ? 'rebuilt (credentials changed)' : 'created'} ` +
+    `for user ${userId} — client ${creds.clientId} (source: ${creds.credSource ?? '?'})`
+  );
   return {
     authToken:  session.authToken,
     apiKey:     creds.apiKey,
@@ -490,17 +509,35 @@ async function placeOrder({
 
     let placeSession = await _getSessionForUser(userId);
     let placeRes;
-    try {
-      placeRes = await _placeOnce(placeSession);
-    } catch (err) {
-      if (err.response?.status === 401 || err.response?.status === 403) {
-        console.warn(`[OrderExecutor] HTTP ${err.response.status} on placement — re-login for ${userId}`);
-        _invalidateSession(userId);
-        placeSession = await _getSessionForUser(userId);
+    let attempt = 0;
+    // Up to two attempts: the first placement may fail with AG7002 while a
+    // stale/concurrent session exists — one forced re-login clears it.
+    for (;;) {
+      attempt++;
+      try {
         placeRes = await _placeOnce(placeSession);
-      } else {
+      } catch (err) {
+        if ((err.response?.status === 401 || err.response?.status === 403) && attempt < 2) {
+          console.warn(`[OrderExecutor] HTTP ${err.response.status} on placement — re-login for ${userId}`);
+          _invalidateSession(userId);
+          placeSession = await _getSessionForUser(userId);
+          continue;
+        }
         throw err;
       }
+
+      const body0 = placeRes?.data;
+      const rejected0 =
+        body0?.status === false ||
+        body0?.success === false;
+      const code0 = body0?.errorCode ?? body0?.errorcode ?? '';
+      if (rejected0 && code0 === 'AG7002' && attempt < 2) {
+        console.warn(`[OrderExecutor] AG7002 on placement for ${userId} — forcing fresh session and retrying once`);
+        _invalidateSession(userId);
+        placeSession = await _getSessionForUser(userId);
+        continue;
+      }
+      break;
     }
 
     const body            = placeRes?.data;
