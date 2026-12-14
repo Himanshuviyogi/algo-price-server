@@ -40,7 +40,7 @@ async function main() {
   console.log('  Full End-to-End Order Test via Price Server');
   console.log(`  Server  : ${SERVER}`);
   console.log('  User    : __owner_test__ (uses server env credentials)');
-  console.log('  Order   : SBIN BUY 1 @ ₹1 LIMIT — safe, never fills');
+  console.log(`  Order   : ${process.env.TEST_SYMBOL ?? 'TCS'} BUY 1 @ ₹1 LIMIT — safe, never fills`);
   console.log('═══════════════════════════════════════════════════════\n');
 
   // ── 1. Health check ────────────────────────────────────────────────────
