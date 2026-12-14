@@ -464,11 +464,28 @@ async function placeOrder({
       userId, 'POST', '/rest/secure/angelbroking/order/v1/placeOrder', payload
     );
 
-    const angelOrderId = res?.data?.orderid || null;
+    // Order-id extraction — Angel One normally nests it as data.orderid, but
+    // some success bodies have come back without it (data:""). Probe all
+    // known shapes and log the raw body when none is present so we can see
+    // exactly what the broker returned instead of silently claiming success.
+    const angelOrderId =
+      res?.data?.orderid ??
+      res?.data?.data?.orderid ??
+      res?.data?.orderId ??
+      null;
+
+    if (!angelOrderId) {
+      console.error(
+        `[OrderExecutor] ⚠️ Angel One success WITHOUT orderid for user ${userId} ` +
+        `(${symbol}) — raw body: ${JSON.stringify(res?.data).slice(0, 600)}`
+      );
+    }
 
     await orderRef.update({
       angel_order_id: angelOrderId,
-      status:         'open',
+      // Only claim 'open' when the broker actually acknowledged with an id;
+      // otherwise keep 'pending' so the UI doesn't report a phantom live order.
+      status:         angelOrderId ? 'open' : 'pending',
       symbol_token:   String(symbolToken),
       updated_at:     admin.firestore.Timestamp.fromDate(new Date()),
     });
