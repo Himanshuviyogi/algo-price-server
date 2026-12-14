@@ -61,6 +61,7 @@ async function _getUserCredentials(userId) {
       apiKey:     cfg.apiKey,
       totpSecret: cfg.totpSecret,
       pin:        cfg.password,
+      credSource: 'env',
     };
   }
 
@@ -88,6 +89,7 @@ async function _getUserCredentials(userId) {
     apiKey:     require('../config').angel.apiKey, // platform-level key
     totpSecret: totp_secret,
     pin,
+    credSource: 'firestore',
   };
 }
 
@@ -151,7 +153,11 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }) {
 async function _getSessionForUser(userId) {
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt) {
-    return { authToken: cached.authToken, apiKey: cached.apiKey };
+    return {
+      authToken:  cached.authToken,
+      apiKey:     cached.apiKey,
+      credSource: cached.credSource ?? null,
+    };
   }
 
   const creds = await _getUserCredentials(userId);
@@ -167,11 +173,16 @@ async function _getSessionForUser(userId) {
   _sessionCache.set(userId, {
     authToken:  session.authToken,
     apiKey:     creds.apiKey,
+    credSource: creds.credSource ?? null,
     expiresAt:  Date.now() + SESSION_TTL_MS,
   });
 
-  console.log(`[OrderExecutor] ✅ Session created for user ${userId}`);
-  return session;
+  console.log(`[OrderExecutor] ✅ Session created for user ${userId} (source: ${creds.credSource ?? '?'})`);
+  return {
+    authToken:  session.authToken,
+    apiKey:     creds.apiKey,
+    credSource: creds.credSource ?? null,
+  };
 }
 
 // ── _invalidateSession ────────────────────────────────────────────────────────
@@ -460,24 +471,59 @@ async function placeOrder({
       `(token=${symbolToken}) @ ₹${price} | ${normProduct} ${normValidity} | user=${userId}`
     );
 
-    const res = await _requestForUser(
-      userId, 'POST', '/rest/secure/angelbroking/order/v1/placeOrder', payload
-    );
+    // ── Place via the user's own session, capturing the FULL broker response ─
+    // Raw axios (not _requestForUser) so HTTP status, content-type and the
+    // untouched body are available for diagnostics when Angel One returns a
+    // success-shaped response without an order id.
+    const _placeOnce = (sess) => axios({
+      method:  'POST',
+      url:     `${ANGEL_BASE}/rest/secure/angelbroking/order/v1/placeOrder`,
+      headers: _buildHeaders(sess.authToken, sess.apiKey),
+      timeout: 15_000,
+      data:    payload,
+    });
 
-    // Order-id extraction — Angel One normally nests it as data.orderid, but
-    // some success bodies have come back without it (data:""). Probe all
-    // known shapes and log the raw body when none is present so we can see
-    // exactly what the broker returned instead of silently claiming success.
+    let placeSession = await _getSessionForUser(userId);
+    let placeRes;
+    try {
+      placeRes = await _placeOnce(placeSession);
+    } catch (err) {
+      if (err.response?.status === 401 || err.response?.status === 403) {
+        console.warn(`[OrderExecutor] HTTP ${err.response.status} on placement — re-login for ${userId}`);
+        _invalidateSession(userId);
+        placeSession = await _getSessionForUser(userId);
+        placeRes = await _placeOnce(placeSession);
+      } else {
+        throw err;
+      }
+    }
+
+    const body            = placeRes?.data;
+    const angelHttpStatus = placeRes?.status ?? null;
+    const angelContentType = placeRes?.headers?.['content-type'] ?? '';
+
+    if (body?.status === false) {
+      const msg = body?.message || 'Angel One API error';
+      throw new Error(`Angel One error [${body?.errorcode || ''}]: ${msg}`);
+    }
+
+    // Order-id extraction — probe every known Angel One response shape.
     const angelOrderId =
-      res?.data?.orderid ??
-      res?.data?.data?.orderid ??
-      res?.data?.orderId ??
+      body?.data?.orderid ??
+      body?.data?.data?.orderid ??
+      body?.data?.orderId ??
+      body?.orderid ??
       null;
+
+    const angelRaw = body == null
+      ? '(empty body)'
+      : (typeof body === 'string' ? body : JSON.stringify(body)).slice(0, 600);
 
     if (!angelOrderId) {
       console.error(
-        `[OrderExecutor] ⚠️ Angel One success WITHOUT orderid for user ${userId} ` +
-        `(${symbol}) — raw body: ${JSON.stringify(res?.data).slice(0, 600)}`
+        `[OrderExecutor] ⚠️ Angel One success WITHOUT orderid — user=${userId} ` +
+        `credSource=${placeSession.credSource ?? '?'} http=${angelHttpStatus} ` +
+        `contentType=${angelContentType} raw=${angelRaw}`
       );
     }
 
@@ -496,7 +542,20 @@ async function placeOrder({
       `${normProduct}/${normValidity} — angelId=${angelOrderId} firestoreId=${firestoreOrderId}`
     );
 
-    return { success: true, angelOrderId, firestoreOrderId };
+    return {
+      success: true,
+      angelOrderId,
+      firestoreOrderId,
+      // Diagnostics — echoed only when the broker did not return an id, so the
+      // failing path is observable straight from the /place-order response
+      // (no pm2 access needed).
+      ...(!angelOrderId && {
+        angelHttpStatus,
+        angelContentType,
+        angelRaw,
+        credSource: placeSession.credSource ?? null,
+      }),
+    };
   } catch (err) {
     await orderRef.update({
       status:           'rejected',
