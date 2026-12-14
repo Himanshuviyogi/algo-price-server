@@ -855,6 +855,47 @@ app.post('/broker/verify', async (req, res) => {
     const creds = credsDoc.data();
     const { client_id, totp_secret, pin } = creds;
 
+    // ── UPSTOX branch ─────────────────────────────────────────────────────
+    // Upstox has no client-code login: the app API key + user PIN + TOTP
+    // secret yield a daily access token. We persist the token + user_id so
+    // the engine can reuse it (and re-login on expiry) without the user
+    // re-entering anything.
+    if (brokerId === 'upstox') {
+      const api_key = creds.api_key;
+      if (!api_key || !pin || !totp_secret) {
+        return res.status(400).json({
+          success: false,
+          error: 'Incomplete credentials — api_key, PIN, and TOTP secret are required.',
+        });
+      }
+
+      const upstox = require('./broker/upstox');
+      let session;
+      try {
+        session = await upstox.loginWithTotp({
+          apiKey: String(api_key).trim(),
+          pin:    String(pin).trim(),
+          totpSecret: String(totp_secret).trim(),
+        });
+      } catch (err) {
+        console.warn(`[BrokerVerify] Upstox login failed for ${uid}:`, err.message);
+        return res.status(200).json({ success: false, error: err.message });
+      }
+
+      await credsDoc.ref.update({
+        is_connected:     true,
+        client_id:        session.userId ?? '',
+        user_id:          session.userId ?? null,
+        user_name:        session.userName ?? null,
+        access_token:     session.accessToken,
+        last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      console.log(`[BrokerVerify] ✅ Upstox connected for ${uid} (client: ${session.userId ?? '?'})`);
+      return res.json({ success: true, user_id: session.userId ?? null });
+    }
+    // ───────────────────────────────────────────────────────────────────────
+
     if (!client_id || !totp_secret || !pin) {
       return res.status(400).json({
         success: false,

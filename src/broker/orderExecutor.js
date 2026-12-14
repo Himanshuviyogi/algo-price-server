@@ -25,6 +25,7 @@ const speakeasy  = require('speakeasy');
 const admin      = require('firebase-admin');
 const riskManager  = require('./riskManager');
 const { findToken } = require('./scripMaster');
+const upstox       = require('./upstox');
 
 // ── Base URL ──────────────────────────────────────────────────────────────────
 
@@ -36,6 +37,47 @@ const ANGEL_BASE = 'https://apiconnect.angelone.in';
 
 const _sessionCache = new Map();
 const SESSION_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
+
+// ── _getActiveBroker ──────────────────────────────────────────────────────────
+
+/**
+ * Resolve which broker connection a user trades through.
+ *
+ * Reads every doc under users/{uid}/broker_connections and picks:
+ *   1. A connected 'angel_one' doc      (legacy default — highest priority)
+ *   2. Any other connected broker doc   (e.g. 'upstox')
+ *   3. The 'angel_one' doc if it exists (preserves the old behaviour of
+ *      attempting Angel One even when is_connected was never flipped)
+ *   4. Any remaining doc, as a last resort
+ *
+ * @returns {Promise<{brokerId: string, data: object} | null>}
+ */
+async function _getActiveBroker(userId) {
+  if (userId === '__owner_test__') {
+    return { brokerId: 'angel_one', data: {} };
+  }
+
+  const snap = await admin.firestore()
+    .collection('users')
+    .doc(userId)
+    .collection('broker_connections')
+    .get();
+
+  const docs = snap.docs
+    .map((d) => ({ brokerId: d.id, data: d.data() ?? {} }))
+    .filter((b) => b.brokerId && b.brokerId.indexOf('_') > 0); // skip junk docs
+
+  const connectedAngel = docs.find((b) => b.brokerId === 'angel_one' && b.data.is_connected === true);
+  if (connectedAngel) return connectedAngel;
+
+  const connectedOther = docs.find((b) => b.brokerId !== 'angel_one' && b.data.is_connected === true);
+  if (connectedOther) return connectedOther;
+
+  const angelDoc = docs.find((b) => b.brokerId === 'angel_one');
+  if (angelDoc) return angelDoc;
+
+  return docs[0] ?? null;
+}
 
 // ── _getUserCredentials ───────────────────────────────────────────────────────
 
@@ -407,6 +449,7 @@ async function placeOrder({
       trigger_price:    Number(triggerPrice ?? 0),
       product:          normProduct,
       validity:         normValidity,
+      broker:           brokerId,
       angel_order_id:   null,
       status:           'rejected',
       rejection_reason: risk.reason,
@@ -416,6 +459,11 @@ async function placeOrder({
     console.warn(`[OrderExecutor] ⛔ Order blocked for user ${userId}: ${risk.reason}`);
     return { success: false, allowed: false, reason: risk.reason, firestoreOrderId: rejRef.id, angelOrderId: null };
   }
+
+  // ── Resolve which broker executes this order (Angel One default) ──────────
+  const activeBroker = await _getActiveBroker(userId);
+  const brokerId     = activeBroker?.brokerId ?? 'angel_one';
+  const brokerData   = activeBroker?.data ?? {};
 
   // ── Write pending order doc ───────────────────────────────────────────────
   const now = new Date();
@@ -431,6 +479,7 @@ async function placeOrder({
     trigger_price:    Number(triggerPrice ?? 0),
     product:          normProduct,
     validity:         normValidity,
+    broker:           brokerId,
     angel_order_id:   null,
     status:           'pending',
     rejection_reason: null,
@@ -459,6 +508,48 @@ async function placeOrder({
         `${action} ${quantity} ${symbol} — paperId=${paperOrderId} firestoreId=${firestoreOrderId}`
       );
       return { success: true, angelOrderId: paperOrderId, firestoreOrderId, paperTrade: true };
+    }
+    // ─────────────────────────────────────────────────────────────────────
+
+    // ── UPSTOX PATH ────────────────────────────────────────────────────────
+    // Executes via the Upstox v2 adapter when that's the user's connected
+    // broker. Angel One remains the default for every other case.
+    if (brokerId === 'upstox') {
+      const creds = {
+        apiKey:    (brokerData.api_key ?? '').trim(),
+        pin:       (brokerData.pin ?? '').trim(),
+        totpSecret: (brokerData.totp_secret ?? '').trim(),
+      };
+      if (!creds.apiKey || !creds.pin || !creds.totpSecret) {
+        throw new Error(
+          'Upstox credentials incomplete — api_key, PIN and TOTP secret are required. ' +
+          'Reconnect your Upstox account in the app.'
+        );
+      }
+
+      const result = await upstox.placeOrderForUser({
+        userId, creds,
+        symbol: symbol.toUpperCase(),
+        action: action.toUpperCase(),
+        orderType: orderType.toUpperCase(),
+        quantity,
+        price: Number(price ?? 0),
+        triggerPrice: Number(triggerPrice ?? 0),
+        productType,
+        validity,
+      });
+
+      await orderRef.update({
+        angel_order_id: result.orderId, // shared field for both brokers
+        status:         'open',
+        updated_at:     admin.firestore.Timestamp.fromDate(new Date()),
+      });
+
+      console.log(
+        `[OrderExecutor] ✅ Upstox order placed for user ${userId}: ` +
+        `${action} ${quantity}×${symbol} — upstoxId=${result.orderId} firestoreId=${firestoreOrderId}`
+      );
+      return { success: true, angelOrderId: result.orderId, firestoreOrderId, broker: 'upstox' };
     }
     // ─────────────────────────────────────────────────────────────────────
 
