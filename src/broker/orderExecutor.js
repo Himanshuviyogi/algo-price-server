@@ -556,10 +556,36 @@ async function placeOrder({
       `${normProduct}/${normValidity} — angelId=${angelOrderId} firestoreId=${firestoreOrderId}`
     );
 
+    // ── JWT claim echo (hashed — no secrets) ─────────────────────────────────
+    // Angel One binds each session's order permissions to claims embedded in
+    // the login JWT (api key / client code / expiry). When one session places
+    // orders and an identical-credential session gets AG7002, comparing these
+    // claim hashes across sessions isolates whether the tokens differ.
+    const _jwtClaims = (() => {
+      try {
+        const parts = String(placeSession.authToken || '').split('.');
+        if (parts.length < 2) return { jwtDecode: 'not-a-jwt' };
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
+        const hash = (s) => require('crypto')
+          .createHash('sha256').update(String(s ?? '')).digest('hex').slice(0, 12);
+        return {
+          jwtApiHash:    hash(payload.apikey ?? payload.apiKey ?? payload.appkey),
+          jwtClientHash: hash(payload.clientcode ?? payload.clientCode ?? payload.sub ?? payload.user),
+          jwtExp:        payload.exp ?? null,
+          jwtKeys:       Object.keys(payload).slice(0, 12).join(','),
+        };
+      } catch (e) {
+        return { jwtDecode: 'failed' };
+      }
+    })();
+
     return {
       success: true,
       angelOrderId,
       firestoreOrderId,
+      // Always-on session fingerprint (hashed claims only) for cross-branch
+      // comparison when diagnosing per-session broker rejections.
+      ..._jwtClaims,
       // Diagnostics — echoed only when the broker did not return an id, so the
       // failing path is observable straight from the /place-order response
       // (no pm2 access needed).
