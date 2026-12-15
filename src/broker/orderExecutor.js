@@ -678,12 +678,31 @@ async function placeOrder({
 
     await orderRef.update({
       angel_order_id: angelOrderId,
-      // Only claim 'open' when the broker actually acknowledged with an id;
-      // otherwise keep 'pending' so the UI doesn't report a phantom live order.
-      status:         angelOrderId ? 'open' : 'pending',
+      // Status stays 'pending' — Angel One accepted the placement request
+      // but the order hasn't executed yet. syncOrderBook will update this
+      // to 'open', 'complete', or 'rejected' once Angel One processes it.
+      // Setting 'open' here caused false "filled" notifications when Angel One
+      // asynchronously rejected the order after returning an order ID.
+      status:         'pending',
       symbol_token:   String(symbolToken),
       updated_at:     admin.firestore.Timestamp.fromDate(new Date()),
     });
+
+    // ── Deferred status confirmation ──────────────────────────────────────
+    // Angel One processes market orders within ~2s. Schedule a sync 4s out
+    // so the Firestore doc is updated with the real status (open/complete/
+    // rejected) before the Cloud Function trigger fires its notification.
+    // Fire-and-forget — don't await, don't block the placement response.
+    setTimeout(async () => {
+      try {
+        if (angelOrderId) {
+          await syncOrderBook(userId);
+          console.log(`[OrderExecutor] ✅ Deferred status sync done for order ${angelOrderId} (user ${userId})`);
+        }
+      } catch (e) {
+        console.warn(`[OrderExecutor] Deferred sync failed for ${angelOrderId}: ${e.message}`);
+      }
+    }, 4_000);
 
     console.log(
       `[OrderExecutor] ✅ Order placed for user ${userId}: ` +
@@ -891,43 +910,75 @@ async function syncOrderBook(userId) {
     return { synced: 0 };
   }
 
-  const db    = _db();
-  const batch = db.batch();
-  const now   = admin.firestore.Timestamp.fromDate(new Date());
+  const db  = _db();
+  const now = admin.firestore.Timestamp.fromDate(new Date());
 
   const _normalizeStatus = (s = '') =>
     ({ complete: 'complete', open: 'open', cancelled: 'cancelled', rejected: 'rejected', pending: 'pending' })[s.toLowerCase()] || s.toLowerCase();
 
+  let synced = 0;
+
   for (const o of orders) {
     if (!o.orderid) continue;
-    const docId = `${userId}_${o.orderid}`;
-    const ref   = db.collection('orders').doc(docId);
-    batch.set(ref, {
-      user_id:          userId,
-      angel_order_id:   String(o.orderid),
-      symbol:           o.tradingsymbol     || '',
-      exchange:         o.exchange           || '',
-      action:           o.transactiontype    || '',
-      order_type:       o.ordertype          || '',
-      quantity:         Number(o.quantity    || 0),
-      price:            Number(o.price       || 0),
-      trigger_price:    Number(o.triggerprice || 0),
-      filled_qty:       Number(o.filledshares || 0),
-      avg_price:        Number(o.averageprice || 0),
-      status:           _normalizeStatus(o.status),
-      rejection_reason: o.text || null,
-      product:          o.producttype || 'INTRADAY',
-      variety:          o.variety     || 'NORMAL',
-      placed_at:        o.ordertime
-        ? admin.firestore.Timestamp.fromDate(new Date(o.ordertime))
-        : now,
-      updated_at: now,
-    }, { merge: true });
+
+    const angelOrderId   = String(o.orderid);
+    const normalStatus   = _normalizeStatus(o.status);
+    const filledQty      = Number(o.filledshares || 0);
+    const avgPrice       = Number(o.averageprice || 0);
+    const rejectionText  = o.text || null;
+
+    // Look up the Firestore doc that placeOrder() created for this angel order id.
+    // placeOrder uses an auto-generated doc id and stores angel_order_id as a field,
+    // so we query by field to find it and update in place — this is the same doc
+    // that onOrderStatusChanged watches, so the Cloud Function will fire correctly.
+    const snap = await db.collection('orders')
+      .where('user_id',        '==', userId)
+      .where('angel_order_id', '==', angelOrderId)
+      .limit(1)
+      .get();
+
+    if (!snap.empty) {
+      // Update the existing doc — preserves the doc ID and all fields placeOrder set.
+      await snap.docs[0].ref.update({
+        status:           normalStatus,
+        filled_qty:       filledQty,
+        avg_price:        avgPrice,
+        rejection_reason: rejectionText,
+        updated_at:       now,
+      });
+    } else {
+      // No matching doc from placeOrder (e.g. order placed directly in Angel One app,
+      // or doc predates this version). Create a new doc keyed by userId_angelOrderId
+      // so it's visible in the order book screen.
+      const docId = `${userId}_${angelOrderId}`;
+      await db.collection('orders').doc(docId).set({
+        user_id:          userId,
+        angel_order_id:   angelOrderId,
+        symbol:           o.tradingsymbol   || '',
+        exchange:         o.exchange        || '',
+        action:           o.transactiontype || '',
+        order_type:       o.ordertype       || '',
+        quantity:         Number(o.quantity    || 0),
+        price:            Number(o.price       || 0),
+        trigger_price:    Number(o.triggerprice || 0),
+        filled_qty:       filledQty,
+        avg_price:        avgPrice,
+        status:           normalStatus,
+        rejection_reason: rejectionText,
+        product:          o.producttype || 'INTRADAY',
+        variety:          o.variety     || 'NORMAL',
+        placed_at:        o.ordertime
+          ? admin.firestore.Timestamp.fromDate(new Date(o.ordertime))
+          : now,
+        updated_at:       now,
+      }, { merge: true });
+    }
+
+    synced++;
   }
 
-  await batch.commit();
-  console.log(`[OrderExecutor] syncOrderBook: upserted ${orders.length} order(s) for user ${userId}`);
-  return { synced: orders.length };
+  console.log(`[OrderExecutor] syncOrderBook: synced ${synced} order(s) for user ${userId}`);
+  return { synced };
 }
 
 // ── exports ───────────────────────────────────────────────────────────────────
