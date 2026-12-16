@@ -57,7 +57,15 @@ async function _getActiveBroker(userId) {
     return { brokerId: 'angel_one', data: {} };
   }
 
-  const snap = await admin.firestore()
+  const db = admin.firestore();
+
+  // Check for an explicit user preference first (written by the Flutter app
+  // when the user picks an active broker from the Broker Setup screen).
+  // This is the users/{uid}.active_broker_id field.
+  const userDoc = await db.collection('users').doc(userId).get();
+  const preferredId = userDoc.data()?.active_broker_id;
+
+  const snap = await db
     .collection('users')
     .doc(userId)
     .collection('broker_connections')
@@ -67,6 +75,20 @@ async function _getActiveBroker(userId) {
     .map((d) => ({ brokerId: d.id, data: d.data() ?? {} }))
     .filter((b) => b.brokerId && b.brokerId.indexOf('_') > 0); // skip junk docs
 
+  // If the user explicitly selected a broker AND it's connected, honour it.
+  if (preferredId) {
+    const preferred = docs.find(
+      (b) => b.brokerId === preferredId && b.data.is_connected === true
+    );
+    if (preferred) return preferred;
+    // Preferred broker exists but isn't connected — fall through to priority chain.
+    console.warn(
+      `[OrderExecutor] active_broker_id="${preferredId}" for ${userId} is not connected — falling back`
+    );
+  }
+
+  // Fallback priority chain (backward-compat):
+  //   1. connected angel_one   2. any other connected   3. angel_one (any)   4. first doc
   const connectedAngel = docs.find((b) => b.brokerId === 'angel_one' && b.data.is_connected === true);
   if (connectedAngel) return connectedAngel;
 
@@ -113,7 +135,7 @@ async function _getUserCredentials(userId) {
     .collection('users')
     .doc(userId)
     .collection('broker_connections')
-    .doc('angel_one')
+    .doc('angel_one')    // This function is only called for the Angel One execution path
     .get();
 
   if (!doc.exists) return null;
