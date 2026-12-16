@@ -105,6 +105,7 @@ async function _getActiveBroker(userId) {
 
 /**
  * Fetch the user's Angel One credentials from Firestore.
+ * Only called for the Angel One execution path — not used for Upstox.
  * Returns null if not found or incomplete.
  *
  * Special case: userId === '__owner_test__' bypasses Firestore and uses
@@ -135,7 +136,7 @@ async function _getUserCredentials(userId) {
     .collection('users')
     .doc(userId)
     .collection('broker_connections')
-    .doc('angel_one')    // This function is only called for the Angel One execution path
+    .doc('angel_one')    // Angel One credentials only — Upstox uses its own path
     .get();
 
   if (!doc.exists) return null;
@@ -143,15 +144,10 @@ async function _getUserCredentials(userId) {
   const d = doc.data();
   const { client_id, api_key, totp_secret, pin } = d;
 
-  // api_key is OPTIONAL per user: when present it is the user's own SmartAPI
-  // app key — required for Angel One to authorize orders in that user's
-  // account (the platform key only executes for its owner account; other
-  // clients get AG7002). Falls back to the platform key so the owner demo
-  // path keeps working without a stored key.
   const userApiKey = api_key && String(api_key).trim() ? String(api_key).trim() : null;
 
   if (!client_id || !totp_secret || !pin) {
-    console.warn(`[OrderExecutor] Incomplete broker credentials for user ${userId}`);
+    console.warn(`[OrderExecutor] Incomplete Angel One credentials for user ${userId}`);
     return null;
   }
 
@@ -213,6 +209,17 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }) {
   return { authToken, apiKey };
 }
 
+// ── _isAngelOneUser ───────────────────────────────────────────────────────────
+//
+// Returns true when the user's active broker resolves to angel_one.
+// Used to guard syncOrderBook / cancelOrder / modifyOrder which only have an
+// Angel One implementation. Upstox equivalents can be added later.
+
+async function _isAngelOneUser(userId) {
+  const broker = await _getActiveBroker(userId);
+  return (broker?.brokerId ?? 'angel_one') === 'angel_one';
+}
+
 // ── _getSessionForUser ────────────────────────────────────────────────────────
 
 /**
@@ -238,7 +245,7 @@ async function _getSessionForUser(userId) {
   const creds = await _getUserCredentials(userId);
   if (!creds) {
     throw new Error(
-      `No broker credentials found for user ${userId}. ` +
+      `No Angel One credentials found for user ${userId}. ` +
       `Please connect your Angel One account in the app.`
     );
   }
@@ -801,6 +808,11 @@ async function modifyOrder({ angelOrderId, orderType, quantity, price, triggerPr
     throw new Error('modifyOrder: angelOrderId, orderType, quantity, and userId are required');
   }
 
+  // modifyOrder is Angel One-specific. Upstox modify is not yet implemented.
+  if (!(await _isAngelOneUser(userId))) {
+    throw new Error('Modify order is not yet supported for Upstox. Please modify manually in the Upstox app.');
+  }
+
   const payload = {
     variety:      'NORMAL',
     orderid:      String(angelOrderId),
@@ -873,6 +885,12 @@ async function cancelOrder({ angelOrderId, userId }) {
     return { success: true, angelOrderId };
   }
 
+  // cancelOrder is Angel One-specific. Upstox cancel is not yet implemented.
+  if (!(await _isAngelOneUser(userId))) {
+    console.warn(`[OrderExecutor] cancelOrder: not supported for non-Angel-One user ${userId} — Upstox cancel TBD`);
+    throw new Error('Cancel order is not yet supported for Upstox. Please cancel manually in the Upstox app.');
+  }
+
   await _requestForUser(userId, 'POST', '/rest/secure/angelbroking/order/v1/cancelOrder', payload);
 
   try {
@@ -923,6 +941,13 @@ async function getOrderStatus(angelOrderId, userId) {
  */
 async function syncOrderBook(userId) {
   if (!userId) throw new Error('syncOrderBook: userId is required');
+
+  // syncOrderBook is Angel One-specific. Skip gracefully for other brokers
+  // (e.g. Upstox) so the order-book screen doesn't crash.
+  if (!(await _isAngelOneUser(userId))) {
+    console.log(`[OrderExecutor] syncOrderBook: skipping non-Angel-One user ${userId}`);
+    return { synced: 0 };
+  }
 
   const res = await _requestForUser(userId, 'GET', '/rest/secure/angelbroking/order/v1/getOrderBook');
   const orders = res?.data || [];
