@@ -192,6 +192,15 @@ async function findInstrumentToken(symbol) {
 
 // ── Order placement ────────────────────────────────────────────────────────────
 
+/** True when NSE cash market is open (9:15 AM – 3:30 PM IST, Mon–Fri). */
+function _isMarketOpen() {
+  const IST = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const day = IST.getUTCDay();
+  if (day === 0 || day === 6) return false; // weekend
+  const totalMin = IST.getUTCHours() * 60 + IST.getUTCMinutes();
+  return totalMin >= 555 && totalMin < 930; // 9:15 AM – 3:30 PM
+}
+
 /** Map our internal product codes to Upstox product codes (I / D / MTF). */
 function _mapProduct(productType = 'MIS') {
   const p = String(productType).toUpperCase();
@@ -228,20 +237,29 @@ async function placeOrderForUser({
   const isMarket = String(orderType).toUpperCase() === 'MARKET';
   const isSL     = String(orderType).toUpperCase() === 'SL' ||
                    String(orderType).toUpperCase() === 'SL-M';
+  const isAmo    = !_isMarketOpen();
+
+  // AMO orders on Upstox only support LIMIT and SL types — not MARKET or SL-M.
+  // If the market is closed and the order type is MARKET, convert to LIMIT
+  // using the provided price so it queues for next open.
+  const effectiveOrderType = (isAmo && isMarket) ? 'LIMIT' : String(orderType).toUpperCase();
+  const effectivePrice     = (isAmo && isMarket) ? Number(price ?? 0) : (isMarket ? 0 : Number(price ?? 0));
+
+  if (isAmo) {
+    console.log(`[Upstox] Market closed — placing as AMO (is_amo=true), orderType=${effectiveOrderType}, price=${effectivePrice}`);
+  }
 
   const body = {
     quantity:           Number(quantity),
     product:            _mapProduct(productType),
     validity:           (validity ?? 'DAY').toUpperCase() === 'IOC' ? 'IOC' : 'DAY',
-    // Upstox rejects with "price not required" if price > 0 on MARKET orders
-    price:              isMarket ? 0 : Number(price ?? 0),
+    price:              effectivePrice,
     instrument_token:   instrumentToken,
-    order_type:         String(orderType).toUpperCase(),
+    order_type:         effectiveOrderType,
     transaction_type:   String(action).toUpperCase(),
     disclosed_quantity: 0,
-    // trigger_price only sent for SL / SL-M orders
     trigger_price:      isSL ? Number(triggerPrice ?? 0) : 0,
-    is_amo:             false,
+    is_amo:             isAmo,
   };
 
   const _placeOnce = (token) => axios.post(
