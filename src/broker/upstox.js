@@ -225,16 +225,22 @@ async function placeOrderForUser({
     throw new Error(`Upstox: no instrument token found for ${symbol}`);
   }
 
+  const isMarket = String(orderType).toUpperCase() === 'MARKET';
+  const isSL     = String(orderType).toUpperCase() === 'SL' ||
+                   String(orderType).toUpperCase() === 'SL-M';
+
   const body = {
     quantity:           Number(quantity),
     product:            _mapProduct(productType),
     validity:           (validity ?? 'DAY').toUpperCase() === 'IOC' ? 'IOC' : 'DAY',
-    price:              Number(price ?? 0),
+    // Upstox rejects with "price not required" if price > 0 on MARKET orders
+    price:              isMarket ? 0 : Number(price ?? 0),
     instrument_token:   instrumentToken,
     order_type:         String(orderType).toUpperCase(),
     transaction_type:   String(action).toUpperCase(),
     disclosed_quantity: 0,
-    trigger_price:      Number(triggerPrice ?? 0),
+    // trigger_price only sent for SL / SL-M orders
+    trigger_price:      isSL ? Number(triggerPrice ?? 0) : 0,
     is_amo:             false,
   };
 
