@@ -23,7 +23,7 @@ const zlib      = require('zlib');
 const speakeasy = require('speakeasy');
 
 const UPSTOX_BASE   = 'https://api.upstox.com';
-const MASTER_URL    = 'https://assets.upstox.com/market-quote/instruments/master.json.gz';
+const MASTER_URL    = 'https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz';
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
 // ── Session cache (per userId) ───────────────────────────────────────────────
@@ -149,7 +149,7 @@ async function _loadMaster(force = false) {
   for (const row of json) {
     const key     = row.instrument_key ?? row.instrument_token;
     const seg     = row.segment ?? '';
-    const symbol  = (row.tradingsymbol ?? '').toUpperCase();
+    const symbol  = (row.trading_symbol ?? row.tradingsymbol ?? '').toUpperCase();
     if (!key || !symbol) continue;
     // Only equity cash segments, preferring NSE when both exchanges list a symbol.
     if (seg !== 'NSE_EQ' && seg !== 'BSE_EQ') continue;
