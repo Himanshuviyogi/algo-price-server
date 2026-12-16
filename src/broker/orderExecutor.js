@@ -75,25 +75,51 @@ async function _getActiveBroker(userId) {
     .map((d) => ({ brokerId: d.id, data: d.data() ?? {} }))
     .filter((b) => b.brokerId && b.brokerId.indexOf('_') > 0); // skip junk docs
 
-  // If the user explicitly selected a broker AND it's connected, honour it.
+  // ── Diagnostic log — always emitted so we can see what Firestore has ──────
+  console.log(
+    `[OrderExecutor] _getActiveBroker ${userId}: ` +
+    `preferredId=${preferredId ?? 'none'} ` +
+    `docs=[${docs.map((b) => `${b.brokerId}(connected=${b.data.is_connected},` +
+      `hasPin=${!!b.data.pin},hasTotp=${!!b.data.totp_secret},hasApiKey=${!!b.data.api_key})`).join(', ')}]`
+  );
+
+  // If the user explicitly selected a broker, honour it regardless of
+  // is_connected — the flag may be stale (server restarted, token expired).
+  // The broker adapter will fail fast with a clear error if creds are bad.
   if (preferredId) {
-    const preferred = docs.find(
-      (b) => b.brokerId === preferredId && b.data.is_connected === true
-    );
-    if (preferred) return preferred;
-    // Preferred broker exists but isn't connected — fall through to priority chain.
-    console.warn(
-      `[OrderExecutor] active_broker_id="${preferredId}" for ${userId} is not connected — falling back`
-    );
+    const preferred = docs.find((b) => b.brokerId === preferredId);
+    if (preferred) {
+      console.log(`[OrderExecutor] Using preferred broker: ${preferredId} for ${userId}`);
+      return preferred;
+    }
+    console.warn(`[OrderExecutor] active_broker_id="${preferredId}" doc not found — falling back`);
   }
 
-  // Fallback priority chain (backward-compat):
-  //   1. connected angel_one   2. any other connected   3. angel_one (any)   4. first doc
+  // Fallback priority chain:
+  //   1. connected angel_one   2. any other connected broker
+  //   3. any broker with credentials (is_connected may be stale — try it)
+  //   4. angel_one doc (any state)   5. first doc
   const connectedAngel = docs.find((b) => b.brokerId === 'angel_one' && b.data.is_connected === true);
   if (connectedAngel) return connectedAngel;
 
   const connectedOther = docs.find((b) => b.brokerId !== 'angel_one' && b.data.is_connected === true);
   if (connectedOther) return connectedOther;
+
+  // Neither is marked connected — but credentials may still be valid
+  // (is_connected is set by the verify endpoint and can go stale after a
+  // server restart or token expiry without re-verify). Pick the best doc
+  // that has actual credentials saved so the adapter can attempt a fresh login.
+  const docWithCreds = docs.find((b) => {
+    if (b.brokerId === 'upstox') return !!(b.data.api_key && b.data.pin && b.data.totp_secret);
+    return !!(b.data.client_id && b.data.totp_secret && b.data.pin); // angel_one
+  });
+  if (docWithCreds) {
+    console.log(
+      `[OrderExecutor] No connected broker found — attempting ${docWithCreds.brokerId} ` +
+      `(has creds, is_connected may be stale) for ${userId}`
+    );
+    return docWithCreds;
+  }
 
   const angelDoc = docs.find((b) => b.brokerId === 'angel_one');
   if (angelDoc) return angelDoc;
