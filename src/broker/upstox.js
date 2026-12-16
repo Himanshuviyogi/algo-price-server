@@ -239,23 +239,17 @@ async function placeOrderForUser({
                    String(orderType).toUpperCase() === 'SL-M';
   const isAmo    = !_isMarketOpen();
 
-  // AMO orders on Upstox only support LIMIT and SL types — not MARKET or SL-M.
-  // If the market is closed and the order type is MARKET, convert to LIMIT
-  // using the provided price so it queues for next open.
-  const effectiveOrderType = (isAmo && isMarket) ? 'LIMIT' : String(orderType).toUpperCase();
-  const effectivePrice     = (isAmo && isMarket) ? Number(price ?? 0) : (isMarket ? 0 : Number(price ?? 0));
-
   if (isAmo) {
-    console.log(`[Upstox] Market closed — placing as AMO (is_amo=true), orderType=${effectiveOrderType}, price=${effectivePrice}`);
+    console.log(`[Upstox] Market closed — placing as AMO for ${userId}`);
   }
 
   const body = {
     quantity:           Number(quantity),
     product:            _mapProduct(productType),
-    validity:           (validity ?? 'DAY').toUpperCase() === 'IOC' ? 'IOC' : 'DAY',
-    price:              effectivePrice,
+    validity:           'DAY',
+    price:              isMarket ? 0 : Number(price ?? 0),
     instrument_token:   instrumentToken,
-    order_type:         effectiveOrderType,
+    order_type:         String(orderType).toUpperCase(),
     transaction_type:   String(action).toUpperCase(),
     disclosed_quantity: 0,
     trigger_price:      isSL ? Number(triggerPrice ?? 0) : 0,
