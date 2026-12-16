@@ -73,7 +73,7 @@ async function _getActiveBroker(userId) {
 
   const docs = snap.docs
     .map((d) => ({ brokerId: d.id, data: d.data() ?? {} }))
-    .filter((b) => b.brokerId && b.brokerId.indexOf('_') > 0); // skip junk docs
+    .filter((b) => b.brokerId && b.brokerId.length >= 4); // skip obviously junk doc IDs
 
   // ── Diagnostic log — always emitted so we can see what Firestore has ──────
   console.log(
