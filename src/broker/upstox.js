@@ -61,22 +61,34 @@ async function loginWithTotp({ apiKey, pin, totpSecret }) {
 
   const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
 
-  const res = await axios.post(
-    `${UPSTOX_BASE}/v2/totp-login/authorization/token`,
-    { totp, pin: String(pin) },
-    {
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept':       'application/json',
-        'x-api-key':    apiKey,
-      },
-      timeout: 15_000,
-    }
-  );
+  let res;
+  try {
+    res = await axios.post(
+      `${UPSTOX_BASE}/v2/totp-login/authorization/token`,
+      { totp, pin: String(pin) },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept':       'application/json',
+          'x-api-key':    apiKey,
+        },
+        timeout: 15_000,
+        validateStatus: () => true,
+      }
+    );
+  } catch (netErr) {
+    throw new Error(`Upstox login network error: ${netErr.message}`);
+  }
 
   const d = res.data;
-  if (!d?.access_token) {
-    throw new Error(d?.message || d?.error?.message || 'Upstox login failed (no access token)');
+  if (res.status >= 400 || !d?.access_token) {
+    // Extract the most descriptive message Upstox provides
+    const msg =
+      d?.message ??
+      d?.error?.message ??
+      d?.errors?.[0]?.message ??
+      (d ? JSON.stringify(d).slice(0, 200) : `HTTP ${res.status}`);
+    throw new Error(`Upstox login failed: ${msg}`);
   }
 
   return {
@@ -236,6 +248,7 @@ async function placeOrderForUser({
         'Authorization': `Bearer ${token}`,
       },
       timeout: 15_000,
+      validateStatus: () => true,   // never throw on HTTP errors — read body below
     }
   );
 
@@ -245,21 +258,31 @@ async function placeOrderForUser({
   for (let attempt = 1; ; attempt++) {
     try {
       res = await _placeOnce(accessToken);
-      break;
-    } catch (err) {
-      if ((err.response?.status === 401 || err.response?.status === 403) && attempt < 2) {
-        console.warn(`[Upstox] HTTP ${err.response.status} on placement — re-login for ${userId}`);
-        invalidateSession(userId);
-        accessToken = await getSessionForUser(userId, creds);
-        continue;
-      }
-      throw err;
+    } catch (netErr) {
+      // True network failure (timeout, DNS)
+      throw new Error(`Upstox network error on order placement: ${netErr.message}`);
     }
+
+    // Retry on token expiry
+    if ((res.status === 401 || res.status === 403) && attempt < 2) {
+      console.warn(`[Upstox] HTTP ${res.status} on placement — re-login for ${userId}`);
+      invalidateSession(userId);
+      accessToken = await getSessionForUser(userId, creds);
+      continue;
+    }
+    break;
   }
 
   const d = res.data;
-  if (d?.status !== 'success' || !d?.data?.order_id) {
-    throw new Error(`Upstox order rejected: ${d?.message || JSON.stringify(d).slice(0, 300)}`);
+
+  // HTTP 4xx/5xx or Upstox-level rejection — extract the real reason
+  if (res.status >= 400 || d?.status !== 'success' || !d?.data?.order_id) {
+    const msg =
+      d?.message ??
+      d?.errors?.[0]?.message ??
+      d?.error?.message ??
+      (d ? JSON.stringify(d).slice(0, 300) : `HTTP ${res.status}`);
+    throw new Error(`Upstox order rejected: ${msg}`);
   }
 
   console.log(
