@@ -269,6 +269,51 @@ async function placeOrderForUser({
   return { orderId: String(d.data.order_id) };
 }
 
+// ── getOrderStatus ────────────────────────────────────────────────────────────
+
+/**
+ * Fetch the final status of a single order from Upstox.
+ * Returns { status, rejectionReason } or null if not found.
+ *
+ * Upstox statuses: open, complete, cancelled, rejected, trigger pending,
+ * modify pending, cancel pending, etc.
+ */
+async function getOrderStatus(orderId, userId, creds) {
+  const accessToken = await getSessionForUser(userId, creds);
+  try {
+    const res = await axios.get(
+      `${UPSTOX_BASE}/v2/order/details`,
+      {
+        params:  { order_id: String(orderId) },
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept:        'application/json',
+        },
+        timeout: 10_000,
+      }
+    );
+    const o = res.data?.data;
+    if (!o) return null;
+
+    const raw    = (o.status ?? '').toLowerCase();
+    const status = raw.includes('reject') ? 'rejected'
+                 : raw.includes('complet') || raw.includes('traded') ? 'complete'
+                 : raw.includes('cancel') ? 'cancelled'
+                 : raw.includes('open') || raw.includes('trigger') ? 'open'
+                 : raw;
+
+    return {
+      status,
+      avgPrice:        o.average_price ?? o.price ?? 0,
+      filledQty:       o.filled_quantity ?? 0,
+      rejectionReason: o.status_message ?? o.rejection_reason ?? null,
+    };
+  } catch (err) {
+    console.warn(`[Upstox] getOrderStatus failed for ${orderId}: ${err.message}`);
+    return null;
+  }
+}
+
 module.exports = {
   loginWithTotp,
   getProfile,
@@ -276,4 +321,5 @@ module.exports = {
   invalidateSession,
   findInstrumentToken,
   placeOrderForUser,
+  getOrderStatus,
 };

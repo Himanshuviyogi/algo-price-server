@@ -604,6 +604,32 @@ async function placeOrder({
         `[OrderExecutor] ✅ Upstox order placed for user ${userId}: ` +
         `${action} ${quantity}×${symbol} — upstoxId=${result.orderId} firestoreId=${firestoreOrderId}`
       );
+
+      // ── Deferred status confirmation (Upstox) ───────────────────────────
+      // Poll Upstox order status ~4s after placement so the Firestore doc
+      // reflects the real final status (open/complete/rejected) before
+      // onOrderStatusChanged fires its notification. Fire-and-forget.
+      setTimeout(async () => {
+        try {
+          const finalStatus = await upstox.getOrderStatus(result.orderId, userId, creds);
+          if (!finalStatus) return;
+          const update = {
+            status:     finalStatus.status,
+            updated_at: admin.firestore.Timestamp.fromDate(new Date()),
+          };
+          if (finalStatus.filledQty)      update.filled_qty  = finalStatus.filledQty;
+          if (finalStatus.avgPrice)       update.avg_price   = finalStatus.avgPrice;
+          if (finalStatus.rejectionReason) update.rejection_reason = finalStatus.rejectionReason;
+          await orderRef.update(update);
+          console.log(
+            `[OrderExecutor] ✅ Upstox deferred status sync: ${result.orderId} → ${finalStatus.status}` +
+            (finalStatus.rejectionReason ? ` (${finalStatus.rejectionReason})` : '')
+          );
+        } catch (e) {
+          console.warn(`[OrderExecutor] Upstox deferred sync failed for ${result.orderId}: ${e.message}`);
+        }
+      }, 4_000);
+
       return { success: true, angelOrderId: result.orderId, firestoreOrderId, broker: 'upstox' };
     }
     // ─────────────────────────────────────────────────────────────────────
