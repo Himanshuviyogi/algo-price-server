@@ -26,6 +26,7 @@ const admin      = require('firebase-admin');
 const riskManager  = require('./riskManager');
 const { findToken } = require('./scripMaster');
 const upstox       = require('./upstox');
+const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 // ── Base URL ──────────────────────────────────────────────────────────────────
 
@@ -194,9 +195,10 @@ async function _getUserCredentials(userId) {
  * Returns { authToken, apiKey } or throws.
  *
  * @param {{ clientId, apiKey, totpSecret, pin }} creds
+ * @param {string|null} localAddress  — outbound IP to bind (null = server default)
  * @returns {Promise<{ authToken: string, apiKey: string }>}
  */
-async function _loginUser({ clientId, apiKey, totpSecret, pin }) {
+async function _loginUser({ clientId, apiKey, totpSecret, pin }, localAddress = null) {
   const totp = speakeasy.totp({
     secret:   totpSecret,
     encoding: 'base32',
@@ -215,12 +217,13 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }) {
         'Accept':           'application/json',
         'X-UserType':       'USER',
         'X-SourceID':       'WEB',
-        'X-ClientLocalIP':  '127.0.0.1',
-        'X-ClientPublicIP': '127.0.0.1',
+        'X-ClientLocalIP':  localAddress || '127.0.0.1',
+        'X-ClientPublicIP': localAddress || '127.0.0.1',
         'X-MACAddress':     '00:00:00:00:00:00',
         'X-PrivateKey':     apiKey,
       },
       timeout: 15_000,
+      ...(localAddress && { localAddress }),
     }
   );
 
@@ -280,31 +283,44 @@ async function _getSessionForUser(userId) {
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
     return {
-      authToken:  cached.authToken,
-      apiKey:     cached.apiKey,
-      credSource: cached.credSource ?? null,
+      authToken:   cached.authToken,
+      apiKey:      cached.apiKey,
+      credSource:  cached.credSource ?? null,
+      localAddress: cached.localAddress ?? null,
     };
   }
 
-  const session = await _loginUser(creds);
+  // Resolve outbound IP once per session — cached 5 min by ipRouter
+  const localAddress = await getOutboundIp(userId);
+
+  const session = await withIpFallback(userId, localAddress, (addr) =>
+    _loginUser(creds, addr)
+  );
+
+  // After withIpFallback, the cache may have been updated to null if
+  // EADDRNOTAVAIL was hit — re-read so we store the effective address.
+  const effectiveAddr = await getOutboundIp(userId); // cache hit — no Firestore read
 
   _sessionCache.set(userId, {
-    authToken:  session.authToken,
-    apiKey:     creds.apiKey,
-    credSource: creds.credSource ?? null,
-    credsHash:  fp,
-    clientId:   creds.clientId,
-    expiresAt:  Date.now() + SESSION_TTL_MS,
+    authToken:    session.authToken,
+    apiKey:       creds.apiKey,
+    credSource:   creds.credSource ?? null,
+    credsHash:    fp,
+    clientId:     creds.clientId,
+    localAddress: effectiveAddr,
+    expiresAt:    Date.now() + SESSION_TTL_MS,
   });
 
   console.log(
     `[OrderExecutor] ✅ Session ${cached ? 'rebuilt (credentials changed)' : 'created'} ` +
-    `for user ${userId} — client ${creds.clientId} (source: ${creds.credSource ?? '?'})`
+    `for user ${userId} — client ${creds.clientId} (source: ${creds.credSource ?? '?'})` +
+    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : '')
   );
   return {
-    authToken:  session.authToken,
-    apiKey:     creds.apiKey,
-    credSource: creds.credSource ?? null,
+    authToken:    session.authToken,
+    apiKey:       creds.apiKey,
+    credSource:   creds.credSource ?? null,
+    localAddress: effectiveAddr,
   };
 }
 
@@ -316,15 +332,15 @@ function _invalidateSession(userId) {
 
 // ── _buildHeaders ─────────────────────────────────────────────────────────────
 
-function _buildHeaders(authToken, apiKey) {
+function _buildHeaders(authToken, apiKey, localAddress = null) {
   return {
     'Content-Type':     'application/json',
     'Accept':           'application/json',
     'Authorization':    `Bearer ${authToken}`,
     'X-UserType':       'USER',
     'X-SourceID':       'WEB',
-    'X-ClientLocalIP':  '127.0.0.1',
-    'X-ClientPublicIP': '127.0.0.1',
+    'X-ClientLocalIP':  localAddress || '127.0.0.1',
+    'X-ClientPublicIP': localAddress || '127.0.0.1',
     'X-MACAddress':     '00:00:00:00:00:00',
     'X-PrivateKey':     apiKey,
   };
@@ -344,12 +360,13 @@ function _buildHeaders(authToken, apiKey) {
 async function _requestForUser(userId, method, path, data = null) {
   let session = await _getSessionForUser(userId);
 
-  const _makeOpts = (s) => {
+  const _makeOpts = (s, addr) => {
     const opts = {
       method,
       url:     `${ANGEL_BASE}${path}`,
-      headers: _buildHeaders(s.authToken, s.apiKey),
+      headers: _buildHeaders(s.authToken, s.apiKey, addr),
       timeout: 15_000,
+      ...(addr && { localAddress: addr }),
     };
     if (data) opts.data = data;
     return opts;
@@ -374,7 +391,9 @@ async function _requestForUser(userId, method, path, data = null) {
         console.warn(`[OrderExecutor] Token expired for user ${userId} — refreshing...`);
         _invalidateSession(userId);
         session = await _getSessionForUser(userId);
-        const retryRes = await axios(_makeOpts(session));
+        const retryRes = await withIpFallback(userId, session.localAddress, (addr) =>
+          axios(_makeOpts(session, addr))
+        );
         return _handleResponse(retryRes, true);
       }
 
@@ -384,7 +403,9 @@ async function _requestForUser(userId, method, path, data = null) {
   };
 
   try {
-    const res = await axios(_makeOpts(session));
+    const res = await withIpFallback(userId, session.localAddress, (addr) =>
+      axios(_makeOpts(session, addr))
+    );
     return _handleResponse(res);
   } catch (err) {
     // Both 401 and 403 indicate an expired/invalid JWT from Angel One
@@ -392,7 +413,9 @@ async function _requestForUser(userId, method, path, data = null) {
       console.warn(`[OrderExecutor] HTTP ${err.response.status} for user ${userId} — refreshing session...`);
       _invalidateSession(userId);
       session = await _getSessionForUser(userId);
-      const retryRes = await axios(_makeOpts(session));
+      const retryRes = await withIpFallback(userId, session.localAddress, (addr) =>
+        axios(_makeOpts(session, addr))
+      );
       if (retryRes.data?.status === false) {
         throw new Error(`Angel One error after retry: ${retryRes.data?.message}`);
       }
@@ -678,13 +701,16 @@ async function placeOrder({
     // Raw axios (not _requestForUser) so HTTP status, content-type and the
     // untouched body are available for diagnostics when Angel One returns a
     // success-shaped response without an order id.
-    const _placeOnce = (sess) => axios({
-      method:  'POST',
-      url:     `${ANGEL_BASE}/rest/secure/angelbroking/order/v1/placeOrder`,
-      headers: _buildHeaders(sess.authToken, sess.apiKey),
-      timeout: 15_000,
-      data:    payload,
-    });
+    const _placeOnce = (sess) => withIpFallback(userId, sess.localAddress, (addr) =>
+      axios({
+        method:  'POST',
+        url:     `${ANGEL_BASE}/rest/secure/angelbroking/order/v1/placeOrder`,
+        headers: _buildHeaders(sess.authToken, sess.apiKey, addr),
+        timeout: 15_000,
+        data:    payload,
+        ...(addr && { localAddress: addr }),
+      })
+    );
 
     let placeSession = await _getSessionForUser(userId);
     let placeRes;

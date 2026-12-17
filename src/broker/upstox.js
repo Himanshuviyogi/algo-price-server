@@ -21,6 +21,7 @@ const axios     = require('axios');
 const crypto    = require('crypto');
 const zlib      = require('zlib');
 const speakeasy = require('speakeasy');
+const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 const UPSTOX_BASE   = 'https://api.upstox.com';
 const MASTER_URL    = 'https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz';
@@ -54,7 +55,7 @@ function _msUntilNextTokenExpiry() {
  *
  * @param {{ apiKey: string, pin: string, totpSecret: string }} creds
  */
-async function loginWithTotp({ apiKey, pin, totpSecret }) {
+async function loginWithTotp({ apiKey, pin, totpSecret }, localAddress = null) {
   if (!apiKey || !pin || !totpSecret) {
     throw new Error('Upstox credentials incomplete — api_key, pin and totp_secret are required');
   }
@@ -74,6 +75,7 @@ async function loginWithTotp({ apiKey, pin, totpSecret }) {
         },
         timeout: 15_000,
         validateStatus: () => true,
+        ...(localAddress && { localAddress }),
       }
     );
   } catch (netErr) {
@@ -126,17 +128,28 @@ async function getSessionForUser(userId, creds) {
     return cached.accessToken;
   }
 
-  const session = await loginWithTotp(creds);
+  // Resolve outbound IP once per session — cached 5 min by ipRouter
+  const localAddress = await getOutboundIp(userId);
+
+  const session = await withIpFallback(userId, localAddress, (addr) =>
+    loginWithTotp(creds, addr)
+  );
+
+  // After withIpFallback, the cache may have been updated to null if
+  // EADDRNOTAVAIL was hit — re-read so we store the effective address.
+  const effectiveAddr = await getOutboundIp(userId); // cache hit — no Firestore read
 
   _sessionCache.set(userId, {
-    accessToken: session.accessToken,
-    credsHash:   fp,
-    expiresAt:   Date.now() + _msUntilNextTokenExpiry(),
+    accessToken:  session.accessToken,
+    credsHash:    fp,
+    localAddress: effectiveAddr,
+    expiresAt:    Date.now() + _msUntilNextTokenExpiry(),
   });
 
   console.log(
     `[Upstox] ✅ Session ${cached ? 'rebuilt (credentials changed)' : 'created'} ` +
-    `for user ${userId}${session.userId ? ` — client ${session.userId}` : ''}`
+    `for user ${userId}${session.userId ? ` — client ${session.userId}` : ''}` +
+    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : '')
   );
   return session.accessToken;
 }
@@ -256,18 +269,21 @@ async function placeOrderForUser({
     is_amo:             isAmo,
   };
 
-  const _placeOnce = (token) => axios.post(
-    `${UPSTOX_BASE}/v2/order/place`,
-    body,
-    {
-      headers: {
-        'Content-Type':  'application/json',
-        'Accept':        'application/json',
-        'Authorization': `Bearer ${token}`,
-      },
-      timeout: 15_000,
-      validateStatus: () => true,   // never throw on HTTP errors — read body below
-    }
+  const _placeOnce = (token) => withIpFallback(userId, _sessionCache.get(userId)?.localAddress ?? null, (addr) =>
+    axios.post(
+      `${UPSTOX_BASE}/v2/order/place`,
+      body,
+      {
+        headers: {
+          'Content-Type':  'application/json',
+          'Accept':        'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        timeout: 15_000,
+        validateStatus: () => true,
+        ...(addr && { localAddress: addr }),
+      }
+    )
   );
 
   // Up to two attempts — an expired token surfaces as HTTP 401/403.
@@ -320,18 +336,22 @@ async function placeOrderForUser({
  * modify pending, cancel pending, etc.
  */
 async function getOrderStatus(orderId, userId, creds) {
-  const accessToken = await getSessionForUser(userId, creds);
+  const accessToken  = await getSessionForUser(userId, creds);
+  const localAddress = _sessionCache.get(userId)?.localAddress ?? null;
   try {
-    const res = await axios.get(
-      `${UPSTOX_BASE}/v2/order/details`,
-      {
-        params:  { order_id: String(orderId) },
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept:        'application/json',
-        },
-        timeout: 10_000,
-      }
+    const res = await withIpFallback(userId, localAddress, (addr) =>
+      axios.get(
+        `${UPSTOX_BASE}/v2/order/details`,
+        {
+          params:  { order_id: String(orderId) },
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept:        'application/json',
+          },
+          timeout: 10_000,
+          ...(addr && { localAddress: addr }),
+        }
+      )
     );
     const o = res.data?.data;
     if (!o) return null;
