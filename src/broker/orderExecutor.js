@@ -27,6 +27,9 @@ const riskManager  = require('./riskManager');
 const { findToken } = require('./scripMaster');
 const upstox       = require('./upstox');
 const dhan         = require('./dhan');
+const zerodha      = require('./zerodha');
+const fyers        = require('./fyers');
+const groww        = require('./groww');
 const aliceblue    = require('./aliceblue');
 const kotakneo     = require('./kotakneo');
 const mstock       = require('./mstock');
@@ -122,6 +125,9 @@ async function _getActiveBroker(userId) {
     if (b.brokerId === 'kotak_neo')  return !!(b.data.consumer_key && b.data.mobile && b.data.pin && b.data.totp_secret);
     if (b.brokerId === 'mstock')     return !!(b.data.client_id && b.data.api_key);
     if (b.brokerId === 'shoonya')    return !!(b.data.client_id && b.data.pin && b.data.totp_secret && b.data.vendor_code && b.data.api_secret);
+    if (b.brokerId === 'zerodha')    return !!(b.data.api_key && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());
+    if (b.brokerId === 'fyers')      return !!(b.data.app_id && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());
+    if (b.brokerId === 'groww')      return !!(b.data.client_id && b.data.access_token);
     return !!(b.data.client_id && b.data.totp_secret && b.data.pin); // angel_one
   });
   if (docWithCreds) {
@@ -661,6 +667,9 @@ async function placeOrder({
       kotak_neo:  { adapter: kotakneo,   buildCreds: (d) => ({ consumerKey: d.consumer_key, consumerSecret: d.consumer_secret, mobile: d.mobile, pin: d.pin, totpSecret: d.totp_secret }) },
       mstock:     { adapter: mstock,     buildCreds: (d) => ({ clientId: d.client_id, apiKey: d.api_key }) },
       shoonya:    { adapter: shoonya,    buildCreds: (d) => ({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }) },
+      zerodha:    { adapter: zerodha,    buildCreds: (d) => ({ apiKey: d.api_key, apiSecret: d.api_secret, accessToken: d.access_token, tokenExpiresAt: d.token_expires_at }) },
+      fyers:      { adapter: fyers,      buildCreds: (d) => ({ appId: d.app_id, appSecret: d.app_secret, accessToken: d.access_token, tokenExpiresAt: d.token_expires_at }) },
+      groww:      { adapter: groww,      buildCreds: (d) => ({ clientId: d.client_id, accessToken: d.access_token }) },
     };
 
     if (_thirdPartyBrokers[brokerId]) {

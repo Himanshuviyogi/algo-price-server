@@ -1083,6 +1083,183 @@ app.post('/broker/verify/shoonya', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
+// ── OAuth login URL endpoints ─────────────────────────────────────────────────
+// GET /oauth/login/zerodha?uid={uid}  — returns { loginUrl }
+// GET /oauth/login/fyers?uid={uid}    — returns { loginUrl }
+// The Flutter app opens loginUrl in a WebView.
+
+app.get('/oauth/login/zerodha', async (req, res) => {
+  try {
+    const { uid } = req.query;
+    if (!uid) return res.status(400).json({ success: false, error: 'uid is required' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('zerodha').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Zerodha credentials not saved yet' });
+    const { api_key } = snap.data();
+    if (!api_key) return res.status(400).json({ success: false, error: 'api_key not found — save credentials first' });
+    const zerodha = require('./broker/zerodha');
+    const redirectUri = `${config.server.publicUrl}/oauth/callback/zerodha`;
+    const loginUrl = zerodha.buildLoginUrl({ apiKey: api_key, uid, redirectUri });
+    res.json({ success: true, loginUrl });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/oauth/login/fyers', async (req, res) => {
+  try {
+    const { uid } = req.query;
+    if (!uid) return res.status(400).json({ success: false, error: 'uid is required' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('fyers').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Fyers credentials not saved yet' });
+    const { app_id } = snap.data();
+    if (!app_id) return res.status(400).json({ success: false, error: 'app_id not found — save credentials first' });
+    const fyers = require('./broker/fyers');
+    const redirectUri = `${config.server.publicUrl}/oauth/callback/fyers`;
+    const loginUrl = fyers.buildLoginUrl({ appId: app_id, redirectUri, uid });
+    res.json({ success: true, loginUrl });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── OAuth callback endpoints ──────────────────────────────────────────────────
+// These are called by Zerodha/Fyers after the user logs in.
+// They exchange the token and save to Firestore, then redirect to a
+// success page the WebView detects to close itself.
+
+const OAUTH_SUCCESS_URL = `${config.server.publicUrl}/oauth/success`;
+
+app.get('/oauth/callback/zerodha', async (req, res) => {
+  const { request_token, state: uid, action } = req.query;
+  if (action === 'login_failed' || !request_token || !uid) {
+    console.warn('[OAuth/Zerodha] Callback missing token or uid');
+    return res.redirect(`${config.server.publicUrl}/oauth/error?broker=zerodha`);
+  }
+  try {
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('zerodha').get();
+    if (!snap.exists) return res.redirect(`${config.server.publicUrl}/oauth/error?broker=zerodha&reason=credentials_not_found`);
+    const { api_key, api_secret } = snap.data();
+    const zerodha = require('./broker/zerodha');
+    const { accessToken, userId: kiteUserId } = await zerodha.exchangeToken({ apiKey: api_key, apiSecret: api_secret, requestToken: request_token });
+    const expiresAt = zerodha._tokenExpiresAt();
+    await snap.ref.update({
+      access_token:    accessToken,
+      token_expires_at: expiresAt,
+      kite_user_id:    kiteUserId ?? null,
+      is_connected:    true,
+      last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[OAuth/Zerodha] ✅ Token saved for user ${uid}`);
+    res.redirect(`${OAUTH_SUCCESS_URL}?broker=zerodha&uid=${uid}`);
+  } catch (err) {
+    console.error('[OAuth/Zerodha] Callback error:', err.message);
+    res.redirect(`${config.server.publicUrl}/oauth/error?broker=zerodha&reason=${encodeURIComponent(err.message)}`);
+  }
+});
+
+app.get('/oauth/callback/fyers', async (req, res) => {
+  const { auth_code: authCode, state: uid } = req.query;
+  if (!authCode || !uid) {
+    console.warn('[OAuth/Fyers] Callback missing auth_code or uid');
+    return res.redirect(`${config.server.publicUrl}/oauth/error?broker=fyers`);
+  }
+  try {
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('fyers').get();
+    if (!snap.exists) return res.redirect(`${config.server.publicUrl}/oauth/error?broker=fyers&reason=credentials_not_found`);
+    const { app_id, app_secret } = snap.data();
+    const fyers = require('./broker/fyers');
+    const { accessToken } = await fyers.exchangeToken({ appId: app_id, appSecret: app_secret, authCode });
+    const expiresAt = fyers._tokenExpiresAt();
+    await snap.ref.update({
+      access_token:     accessToken,
+      token_expires_at: expiresAt,
+      is_connected:     true,
+      last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[OAuth/Fyers] ✅ Token saved for user ${uid}`);
+    res.redirect(`${OAUTH_SUCCESS_URL}?broker=fyers&uid=${uid}`);
+  } catch (err) {
+    console.error('[OAuth/Fyers] Callback error:', err.message);
+    res.redirect(`${config.server.publicUrl}/oauth/error?broker=fyers&reason=${encodeURIComponent(err.message)}`);
+  }
+});
+
+// Simple success/error pages — the Flutter WebView detects these URLs
+app.get('/oauth/success', (req, res) => {
+  const { broker } = req.query;
+  res.send(`<html><body style="font-family:sans-serif;text-align:center;padding:40px"><h2>✅ ${broker} Connected</h2><p>You can close this window.</p></body></html>`);
+});
+app.get('/oauth/error', (req, res) => {
+  const { broker, reason } = req.query;
+  res.send(`<html><body style="font-family:sans-serif;text-align:center;padding:40px"><h2>❌ ${broker} Connection Failed</h2><p>${reason ?? 'Unknown error'}</p><p>Please try again.</p></body></html>`);
+});
+
+// ── POST /broker/verify/zerodha ───────────────────────────────────────────────
+// Zerodha/Fyers don't need a traditional verify — the OAuth callback already
+// validates credentials. This endpoint just checks if a valid token exists.
+app.post('/broker/verify/zerodha', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('zerodha').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    // If access_token is already set and not expired, that's a valid connection
+    if (d.access_token && d.token_expires_at > Date.now()) {
+      return res.json({ success: true, message: 'token_valid' });
+    }
+    // No token yet — tell Flutter to initiate the WebView OAuth flow
+    res.json({ success: false, error: 'oauth_required', requires_oauth: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/broker/verify/fyers', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('fyers').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (d.access_token && d.token_expires_at > Date.now()) {
+      return res.json({ success: true, message: 'token_valid' });
+    }
+    res.json({ success: false, error: 'oauth_required', requires_oauth: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── POST /broker/verify/groww ─────────────────────────────────────────────────
+app.post('/broker/verify/groww', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('groww').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (!d.client_id || !d.access_token) return res.status(400).json({ success: false, error: 'client_id and access_token are required' });
+    const groww = require('./broker/groww');
+    try { await groww.loginWithCreds({ clientId: d.client_id, accessToken: d.access_token }); }
+    catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`[BrokerVerify] ✅ Groww verified for ${uid}`);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.post('/start-broker', requireAuth('admin'), async (req, res) => {
   if (angelOne.isConnected()) {
     return res.json({ success: true, message: 'Broker already connected' });
