@@ -26,6 +26,11 @@ const admin      = require('firebase-admin');
 const riskManager  = require('./riskManager');
 const { findToken } = require('./scripMaster');
 const upstox       = require('./upstox');
+const dhan         = require('./dhan');
+const aliceblue    = require('./aliceblue');
+const kotakneo     = require('./kotakneo');
+const mstock       = require('./mstock');
+const shoonya      = require('./shoonya');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 // ── Base URL ──────────────────────────────────────────────────────────────────
@@ -111,7 +116,12 @@ async function _getActiveBroker(userId) {
   // server restart or token expiry without re-verify). Pick the best doc
   // that has actual credentials saved so the adapter can attempt a fresh login.
   const docWithCreds = docs.find((b) => {
-    if (b.brokerId === 'upstox') return !!(b.data.api_key && b.data.pin && b.data.totp_secret);
+    if (b.brokerId === 'upstox')     return !!(b.data.api_key && b.data.pin && b.data.totp_secret);
+    if (b.brokerId === 'dhan')       return !!(b.data.client_id && b.data.access_token);
+    if (b.brokerId === 'alice_blue') return !!(b.data.client_id && b.data.api_key && b.data.totp_secret);
+    if (b.brokerId === 'kotak_neo')  return !!(b.data.consumer_key && b.data.mobile && b.data.pin && b.data.totp_secret);
+    if (b.brokerId === 'mstock')     return !!(b.data.client_id && b.data.api_key);
+    if (b.brokerId === 'shoonya')    return !!(b.data.client_id && b.data.pin && b.data.totp_secret && b.data.vendor_code && b.data.api_secret);
     return !!(b.data.client_id && b.data.totp_secret && b.data.pin); // angel_one
   });
   if (docWithCreds) {
@@ -590,8 +600,6 @@ async function placeOrder({
     // ─────────────────────────────────────────────────────────────────────
 
     // ── UPSTOX PATH ────────────────────────────────────────────────────────
-    // Executes via the Upstox v2 adapter when that's the user's connected
-    // broker. Angel One remains the default for every other case.
     if (brokerId === 'upstox') {
       const creds = {
         apiKey:    (brokerData.api_key ?? '').trim(),
@@ -618,42 +626,83 @@ async function placeOrder({
       });
 
       await orderRef.update({
-        angel_order_id: result.orderId, // shared field for both brokers
+        angel_order_id: result.orderId,
         status:         'open',
         updated_at:     admin.firestore.Timestamp.fromDate(new Date()),
       });
 
-      console.log(
-        `[OrderExecutor] ✅ Upstox order placed for user ${userId}: ` +
-        `${action} ${quantity}×${symbol} — upstoxId=${result.orderId} firestoreId=${firestoreOrderId}`
-      );
+      console.log(`[OrderExecutor] ✅ Upstox order placed for user ${userId}: ${action} ${quantity}×${symbol} — upstoxId=${result.orderId} firestoreId=${firestoreOrderId}`);
 
-      // ── Deferred status confirmation (Upstox) ───────────────────────────
-      // Poll Upstox order status ~4s after placement so the Firestore doc
-      // reflects the real final status (open/complete/rejected) before
-      // onOrderStatusChanged fires its notification. Fire-and-forget.
       setTimeout(async () => {
         try {
           const finalStatus = await upstox.getOrderStatus(result.orderId, userId, creds);
           if (!finalStatus) return;
-          const update = {
-            status:     finalStatus.status,
-            updated_at: admin.firestore.Timestamp.fromDate(new Date()),
-          };
-          if (finalStatus.filledQty)      update.filled_qty  = finalStatus.filledQty;
-          if (finalStatus.avgPrice)       update.avg_price   = finalStatus.avgPrice;
-          if (finalStatus.rejectionReason) update.rejection_reason = finalStatus.rejectionReason;
+          const update = { status: finalStatus.status, updated_at: admin.firestore.Timestamp.fromDate(new Date()) };
+          if (finalStatus.filledQty)      update.filled_qty         = finalStatus.filledQty;
+          if (finalStatus.avgPrice)       update.avg_price          = finalStatus.avgPrice;
+          if (finalStatus.rejectionReason) update.rejection_reason  = finalStatus.rejectionReason;
           await orderRef.update(update);
-          console.log(
-            `[OrderExecutor] ✅ Upstox deferred status sync: ${result.orderId} → ${finalStatus.status}` +
-            (finalStatus.rejectionReason ? ` (${finalStatus.rejectionReason})` : '')
-          );
         } catch (e) {
           console.warn(`[OrderExecutor] Upstox deferred sync failed for ${result.orderId}: ${e.message}`);
         }
       }, 4_000);
 
       return { success: true, angelOrderId: result.orderId, firestoreOrderId, broker: 'upstox' };
+    }
+    // ─────────────────────────────────────────────────────────────────────
+
+    // ── THIRD-PARTY BROKER PATHS ──────────────────────────────────────────
+    // Dhan, Alice Blue, Kotak Neo, MStock, Shoonya share the same execution
+    // contract: placeOrderForUser({ userId, creds, ...orderParams })
+    // Returns { orderId }. We store it in angel_order_id for consistency.
+    const _thirdPartyBrokers = {
+      dhan:       { adapter: dhan,       buildCreds: (d) => ({ clientId: d.client_id, accessToken: d.access_token }) },
+      alice_blue: { adapter: aliceblue,  buildCreds: (d) => ({ clientId: d.client_id, apiKey: d.api_key, totpSecret: d.totp_secret }) },
+      kotak_neo:  { adapter: kotakneo,   buildCreds: (d) => ({ consumerKey: d.consumer_key, consumerSecret: d.consumer_secret, mobile: d.mobile, pin: d.pin, totpSecret: d.totp_secret }) },
+      mstock:     { adapter: mstock,     buildCreds: (d) => ({ clientId: d.client_id, apiKey: d.api_key }) },
+      shoonya:    { adapter: shoonya,    buildCreds: (d) => ({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }) },
+    };
+
+    if (_thirdPartyBrokers[brokerId]) {
+      const { adapter, buildCreds } = _thirdPartyBrokers[brokerId];
+      const creds = buildCreds(brokerData);
+
+      const result = await adapter.placeOrderForUser({
+        userId, creds,
+        symbol:      symbol.toUpperCase(),
+        action:      action.toUpperCase(),
+        orderType:   orderType.toUpperCase(),
+        quantity,
+        price:       Number(price ?? 0),
+        triggerPrice: Number(triggerPrice ?? 0),
+        productType,
+        validity,
+      });
+
+      await orderRef.update({
+        angel_order_id: result.orderId,
+        status:         'open',
+        updated_at:     admin.firestore.Timestamp.fromDate(new Date()),
+      });
+
+      console.log(`[OrderExecutor] ✅ ${brokerId} order placed for user ${userId}: ${action} ${quantity}×${symbol} — orderId=${result.orderId} firestoreId=${firestoreOrderId}`);
+
+      setTimeout(async () => {
+        try {
+          const finalStatus = await adapter.getOrderStatus(result.orderId, userId, creds);
+          if (!finalStatus) return;
+          const update = { status: finalStatus.status, updated_at: admin.firestore.Timestamp.fromDate(new Date()) };
+          if (finalStatus.filledQty)       update.filled_qty        = finalStatus.filledQty;
+          if (finalStatus.avgPrice)        update.avg_price         = finalStatus.avgPrice;
+          if (finalStatus.rejectionReason) update.rejection_reason  = finalStatus.rejectionReason;
+          await orderRef.update(update);
+          console.log(`[OrderExecutor] ✅ ${brokerId} deferred status sync: ${result.orderId} → ${finalStatus.status}`);
+        } catch (e) {
+          console.warn(`[OrderExecutor] ${brokerId} deferred sync failed for ${result.orderId}: ${e.message}`);
+        }
+      }, 4_000);
+
+      return { success: true, angelOrderId: result.orderId, firestoreOrderId, broker: brokerId };
     }
     // ─────────────────────────────────────────────────────────────────────
 

@@ -975,6 +975,114 @@ app.post('/broker/verify', async (req, res) => {
   }
 });
 
+// ── POST /broker/verify/dhan ──────────────────────────────────────────────────
+app.post('/broker/verify/dhan', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('dhan').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (!d.client_id || !d.access_token) return res.status(400).json({ success: false, error: 'client_id and access_token are required' });
+    const dhanAdapter = require('./broker/dhan');
+    try { await dhanAdapter.loginWithCreds({ clientId: d.client_id, accessToken: d.access_token }); }
+    catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`[BrokerVerify] ✅ Dhan verified for ${uid}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+// ── POST /broker/verify/alice_blue ────────────────────────────────────────────
+app.post('/broker/verify/alice_blue', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('alice_blue').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (!d.client_id || !d.api_key || !d.totp_secret) return res.status(400).json({ success: false, error: 'client_id, api_key and totp_secret are required' });
+    const ab = require('./broker/aliceblue');
+    let session;
+    try { session = await ab.loginWithCreds({ clientId: d.client_id, apiKey: d.api_key, totpSecret: d.totp_secret }); }
+    catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({ is_connected: true, session_id: session.sessionId, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`[BrokerVerify] ✅ Alice Blue verified for ${uid}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+// ── POST /broker/verify/kotak_neo ─────────────────────────────────────────────
+app.post('/broker/verify/kotak_neo', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('kotak_neo').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (!d.consumer_key || !d.mobile || !d.pin || !d.totp_secret) return res.status(400).json({ success: false, error: 'consumer_key, mobile, pin and totp_secret are required' });
+    const kn = require('./broker/kotakneo');
+    try { await kn.loginWithCreds({ consumerKey: d.consumer_key, consumerSecret: d.consumer_secret, mobile: d.mobile, pin: d.pin, totpSecret: d.totp_secret }); }
+    catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`[BrokerVerify] ✅ Kotak Neo verified for ${uid}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+// ── POST /broker/verify/mstock ────────────────────────────────────────────────
+app.post('/broker/verify/mstock', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('mstock').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (!d.client_id || !d.api_key) return res.status(400).json({ success: false, error: 'client_id and api_key are required' });
+    const ms = require('./broker/mstock');
+    try { await ms.loginWithCreds({ clientId: d.client_id, apiKey: d.api_key }); }
+    catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`[BrokerVerify] ✅ MStock verified for ${uid}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+// ── POST /broker/verify/shoonya ───────────────────────────────────────────────
+app.post('/broker/verify/shoonya', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    const decoded = await verifyToken(idToken);
+    const { uid } = req.body;
+    if (!uid || decoded.uid !== uid) return res.status(403).json({ success: false, error: 'Forbidden' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('shoonya').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
+    const d = snap.data();
+    if (!d.client_id || !d.pin || !d.totp_secret || !d.vendor_code || !d.api_secret)
+      return res.status(400).json({ success: false, error: 'client_id, pin, totp_secret, vendor_code and api_secret are required' });
+    const sh = require('./broker/shoonya');
+    let session;
+    try { session = await sh.loginWithCreds({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }); }
+    catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({ is_connected: true, user_token: session.userToken, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`[BrokerVerify] ✅ Shoonya verified for ${uid}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
 app.post('/start-broker', requireAuth('admin'), async (req, res) => {
   if (angelOne.isConnected()) {
     return res.json({ success: true, message: 'Broker already connected' });
