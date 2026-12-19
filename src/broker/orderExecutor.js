@@ -488,7 +488,8 @@ function _db() {
  * @param {number} opts.price         - 0 for MARKET orders
  * @param {number} [opts.triggerPrice]
  * @param {string} opts.userId        - Firebase UID (used to look up credentials)
- * @param {string} [opts.signalId]
+ * @param {string} [opts.strategyId]  - strategy doc ID (new field from Firebase Functions)
+ * @param {string} [opts.signalId]    - legacy alias for strategyId (admin-signal path)
  * @param {string} [opts.productType] - "CNC" | "MIS" | "NRML" | "INTRADAY"
  *                                      Angel One accepts both "MIS" and "INTRADAY" for intraday.
  * @param {string} [opts.validity]    - "DAY" | "IOC"
@@ -504,11 +505,15 @@ async function placeOrder({
   price,
   triggerPrice = 0,
   userId,
-  signalId = null,
+  strategyId  = null,   // new canonical field — from Firebase Functions engine
+  signalId    = null,   // legacy alias — admin-signal path
   paperTrade  = false,    // caller can force paper mode per-order
   productType = 'MIS',    // default intraday; callers should always pass this explicitly
   validity    = 'DAY',
 }) {
+  // Resolve canonical id — strategyId takes precedence over legacy signalId
+  const resolvedId = strategyId ?? signalId;
+
   if (!symbol || !exchange || !action || !orderType || !quantity || !userId) {
     throw new Error('placeOrder: missing required fields');
   }
@@ -533,7 +538,8 @@ async function placeOrder({
   if (!risk.allowed) {
     const rejRef = await _db().collection('orders').add({
       user_id:          userId,
-      signal_id:        signalId,
+      strategy_id:      resolvedId,   // canonical field read by onOrderStatusChanged
+      signal_id:        resolvedId,   // backward-compat alias
       symbol:           symbol.toUpperCase(),
       exchange:         exchange.toUpperCase(),
       action:           action.toUpperCase(),
@@ -563,7 +569,8 @@ async function placeOrder({
   const now = new Date();
   const orderRef = await _db().collection('orders').add({
     user_id:          userId,
-    signal_id:        signalId,
+    strategy_id:      resolvedId,   // canonical field read by onOrderStatusChanged
+    signal_id:        resolvedId,   // backward-compat alias
     symbol:           symbol.toUpperCase(),
     exchange:         exchange.toUpperCase(),
     action:           action.toUpperCase(),

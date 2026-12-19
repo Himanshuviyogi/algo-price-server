@@ -119,7 +119,9 @@ function isOrderValueExceeded(quantity, price, maxOrderValue) {
 /**
  * Async check — does the user already hold the max number of open positions?
  *
- * Counts Firestore `positions` docs for this user where status == 'open'.
+ * Counts users/{uid}/strategies docs with status == 'in_position'.
+ * This is the same source the Firebase Functions engine uses, so both layers
+ * agree on what constitutes an "open" position.
  *
  * @param {string} userId
  * @param {number} maxPositions
@@ -128,10 +130,10 @@ function isOrderValueExceeded(quantity, price, maxOrderValue) {
 async function isMaxPositionsExceeded(userId, maxPositions) {
   try {
     const snap = await admin.firestore()
-      .collection('positions')
-      .where('user_id', '==', userId)
-      .where('status', '==', 'open')
-      .count()   // Firestore COUNT aggregation — no document data fetched
+      .collection('users').doc(userId)
+      .collection('strategies')
+      .where('status', '==', 'in_position')
+      .count()
       .get();
 
     const openCount = snap.data().count;
@@ -144,7 +146,6 @@ async function isMaxPositionsExceeded(userId, maxPositions) {
     }
     return { allowed: true, reason: null };
   } catch (err) {
-    // If count query fails (e.g. index not ready), fail open to avoid blocking all orders
     console.warn('[RiskManager] isMaxPositionsExceeded query failed — allowing order:', err.message);
     return { allowed: true, reason: null };
   }
@@ -153,9 +154,9 @@ async function isMaxPositionsExceeded(userId, maxPositions) {
 /**
  * Async check — has the user's realised P&L today already hit the daily loss floor?
  *
- * Sums `pnl` field on Firestore `positions` docs that were closed today
- * (closed_at >= today midnight IST). A negative sum below -daily_loss_limit
- * blocks further trading.
+ * Reads users/{uid}/strategies where status is 'sl_hit' or 'stoploss_hit'
+ * and exited_at >= today midnight IST — matching the same source the Firebase
+ * Functions engine writes to.  Field name is realised_pnl_rs (not pnl).
  *
  * @param {string} userId
  * @param {number} dailyLossLimit   - positive number, e.g. 5000 means max loss is ₹5000
@@ -163,7 +164,6 @@ async function isMaxPositionsExceeded(userId, maxPositions) {
  */
 async function isDailyLossLimitBreached(userId, dailyLossLimit) {
   try {
-    // Midnight IST today (IST = UTC+5:30)
     const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
     const nowUtc        = Date.now();
     const nowIst        = new Date(nowUtc + IST_OFFSET_MS);
@@ -175,32 +175,33 @@ async function isDailyLossLimitBreached(userId, dailyLossLimit) {
       ) - IST_OFFSET_MS
     );
 
+    // Mirror the same query used in Firebase Functions getDailyLossRs()
     const snap = await admin.firestore()
-      .collection('positions')
-      .where('user_id',   '==', userId)
-      .where('status',    '==', 'closed')
-      .where('closed_at', '>=', admin.firestore.Timestamp.fromDate(midnightIst))
+      .collection('users').doc(userId)
+      .collection('strategies')
+      .where('status',    'in',  ['sl_hit', 'stoploss_hit'])
+      .where('exited_at', '>=',  admin.firestore.Timestamp.fromDate(midnightIst))
       .get();
 
     if (snap.empty) return { allowed: true, reason: null };
 
-    // Sum realised P&L across all closed positions today
-    let realisedPnl = 0;
+    let totalLoss = 0;
     snap.docs.forEach(doc => {
-      const val = doc.data().pnl;
-      if (typeof val === 'number' && isFinite(val)) realisedPnl += val;
+      const pnl = doc.data().realised_pnl_rs;   // field written by onPositionMonitor
+      if (typeof pnl === 'number' && isFinite(pnl) && pnl < 0) {
+        totalLoss += Math.abs(pnl);
+      }
     });
 
-    if (realisedPnl <= -Math.abs(dailyLossLimit)) {
+    if (totalLoss >= Math.abs(dailyLossLimit)) {
       return {
         allowed: false,
-        reason:  `Daily loss limit ₹${dailyLossLimit.toFixed(2)} breached — realised P&L today: ₹${realisedPnl.toFixed(2)}`,
+        reason:  `Daily loss limit ₹${dailyLossLimit.toFixed(2)} breached — realised loss today: ₹${totalLoss.toFixed(2)}`,
       };
     }
 
     return { allowed: true, reason: null };
   } catch (err) {
-    // Fail open — don't block orders if the check itself errors
     console.warn('[RiskManager] isDailyLossLimitBreached query failed — allowing order:', err.message);
     return { allowed: true, reason: null };
   }

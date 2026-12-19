@@ -621,16 +621,23 @@ const orderExecutor = require('./broker/orderExecutor');
 
 // POST /place-order
 // Body: { userId, symbol, exchange, action, orderType, quantity, price,
-//         triggerPrice, signalId, productType, validity, paperTrade }
+//         triggerPrice, strategyId, signalId, productType, validity, paperTrade }
+// Note: Firebase Functions sends 'strategyId'; admin-signal path sends 'signalId'.
+// Both are accepted — strategyId takes precedence.
 app.post('/place-order', requireAuth(), async (req, res) => {
   try {
     const {
       userId, symbol, exchange, action, orderType,
-      quantity, price, triggerPrice = 0, signalId = null,
+      quantity, price, triggerPrice = 0,
+      strategyId = null,   // new field — from Firebase Functions engine
+      signalId   = null,   // legacy field — kept for admin-signal path
       paperTrade = false,
       productType = 'MIS',   // CNC | MIS | NRML — forwarded to Angel One
       validity    = 'DAY',   // DAY | IOC
     } = req.body;
+
+    // Resolve the canonical strategy/signal id — prefer the new field name
+    const resolvedStrategyId = strategyId ?? signalId;
 
     if (!userId || !symbol || !exchange || !action || !orderType || !quantity) {
       return res.status(400).json({
@@ -642,7 +649,10 @@ app.post('/place-order', requireAuth(), async (req, res) => {
     const result = await orderExecutor.placeOrder({
       symbol, exchange, action, orderType,
       quantity, price, triggerPrice,
-      userId, signalId, paperTrade,
+      userId,
+      signalId:   resolvedStrategyId,   // orderExecutor stores this as signal_id / strategy_id
+      strategyId: resolvedStrategyId,
+      paperTrade,
       productType, validity,
     });
 
