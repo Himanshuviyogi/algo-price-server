@@ -91,7 +91,12 @@ async function exchangeToken({ apiKey, apiSecret, requestToken }, localAddress =
  * state encodes the Firebase UID so the callback knows which user to update.
  */
 function buildLoginUrl({ apiKey, uid }) {
-  const params = new URLSearchParams({ api_key: apiKey, v: '3', state: uid });
+  const params = new URLSearchParams({
+    api_key:      apiKey,
+    v:            '3',
+    state:        uid,
+    redirect_uri: 'http://localhost/oauth/callback/zerodha',
+  });
   return `${LOGIN_URL}?${params.toString()}`;
 }
 
