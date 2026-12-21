@@ -6,7 +6,7 @@
  * Firestore fields: api_key, api_secret
  *
  * Token endpoint: POST https://api.groww.in/v1/token/api/access
- *   Header:  Authorization: {API_KEY}   (raw key, NOT "Bearer ...")
+ *   Header:  Authorization: Bearer {API_KEY}   (Bearer prefix required, same as other endpoints)
  *   Body:    { key_type: "approval", checksum: SHA256(secret+timestamp), timestamp }
  *   Returns: { status: "SUCCESS", payload: { token, expiry, ... } }
  *
@@ -50,7 +50,7 @@ async function _generateToken(apiKey, apiSecret, localAddress = null) {
     timestamp,
   }, {
     headers: {
-      'Authorization':  apiKey,   // raw API key — NOT "Bearer ..."
+      'Authorization':  `Bearer ${apiKey}`,   // Bearer prefix required even for the token endpoint
       'Content-Type':   'application/json',
       'Accept':         'application/json',
       'X-API-VERSION':  '1.0',
