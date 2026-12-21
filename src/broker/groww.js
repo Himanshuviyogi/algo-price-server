@@ -62,11 +62,10 @@ async function _generateToken(apiKey, apiSecret, localAddress = null) {
 
   const d = res.data;
   if (res.status === 401 || res.status === 403 || d?.status === 'FAILURE') {
-    const msg = d?.error?.message ?? d?.message ?? `HTTP ${res.status}`;
-    throw new Error(`Groww token generation failed — ${msg}. Check your API Key and Secret.`);
+    throw new Error(_friendlyError(d, res.status, 'token'));
   }
   if (res.status >= 500) {
-    throw new Error(`Groww API error (HTTP ${res.status})`);
+    throw new Error(_friendlyError(d, res.status, 'token'));
   }
 
   // Response is { token, expiry } at the top level (confirmed from official SDK source).
@@ -114,7 +113,39 @@ async function getSessionForUser(userId, creds) {
   return { accessToken: session.accessToken, localAddress: effectiveAddr };
 }
 
-// ── _mapProduct ───────────────────────────────────────────────────────────────
+// ── _friendlyError ────────────────────────────────────────────────────────────
+// Maps Groww error codes and HTTP statuses to plain user-readable messages.
+function _friendlyError(d, httpStatus, context = 'order') {
+  const code    = d?.error?.code ?? d?.code ?? '';
+  const rawMsg  = d?.error?.message ?? d?.message ?? d?.remark ?? '';
+
+  // Groww error code table
+  const codeMap = {
+    GA000: 'Groww is experiencing an issue right now. Please try again in a moment.',
+    GA001: 'The order details are invalid. Please check the quantity, price, and symbol.',
+    GA003: 'Groww cannot process orders right now (service unavailable). Try again shortly.',
+    GA004: 'The stock or instrument was not found on Groww. Check the trading symbol.',
+    GA005: 'Your Groww account is not authorised to place this order. Check your account permissions.',
+    GA006: 'This order cannot be processed by Groww. It may be outside market hours or against exchange rules.',
+    GA007: 'A duplicate order was detected. This order may have already been placed.',
+  };
+
+  if (codeMap[code]) return codeMap[code];
+
+  // HTTP-level fallbacks
+  if (httpStatus === 401 || httpStatus === 403) {
+    return context === 'token'
+      ? 'Groww API key or secret is invalid. Please reconnect your Groww account.'
+      : 'Groww session expired. The token will be refreshed on the next order.';
+  }
+  if (httpStatus === 429) return 'Too many requests to Groww. Please wait a moment before trying again.';
+  if (httpStatus >= 500)  return 'Groww servers are down. Please try again in a few minutes.';
+
+  // Fall back to Groww's own message if it's short and readable, else generic
+  if (rawMsg && rawMsg.length < 120) return rawMsg;
+  return 'Order could not be placed on Groww. Please try again.';
+}
+
 function _mapProduct(p) {
   const m = { MIS: 'MIS', INTRADAY: 'MIS', CNC: 'CNC', DELIVERY: 'CNC', NRML: 'NRML', CARRY_FORWARD: 'NRML' };
   return m[(p ?? 'MIS').toUpperCase()] ?? 'MIS';
@@ -166,8 +197,7 @@ async function placeOrderForUser({
 
   const d = res.data;
   if (res.status >= 400 || d?.status === 'FAILURE' || !d?.groww_order_id) {
-    const msg = d?.error?.message ?? d?.message ?? JSON.stringify(d).slice(0, 200);
-    throw new Error(`Groww order rejected: ${msg}`);
+    throw new Error(_friendlyError(d, res.status, 'order'));
   }
 
   const orderId = String(d.groww_order_id);
