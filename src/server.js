@@ -20,6 +20,7 @@ const config    = require('./config');
 const priceCache = require('./cache/priceCache');
 const angelOne  = require('./broker/angelOne');
 const { verifyToken, initFirebase } = require('./auth/firebaseAuth');
+const admin = require('firebase-admin');
 const { getAllSymbols, loadFromFirestore } = require('./broker/instrumentTokens');
 const { searchInstruments, getFnoContracts, findToken } = require('./broker/scripMaster');
 
