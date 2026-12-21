@@ -29,37 +29,43 @@ async function _loadMaster(force = false) {
 
   const res = await axios.get(MASTER_URL, { responseType: 'text', timeout: 30_000 });
   const lines = res.data.split('\n');
-  const header = lines[0].split(',').map(h => h.trim().replace(/"/g, ''));
 
-  // Column indices — Dhan CSV headers (may vary, detect dynamically)
-  const iSecurity = header.findIndex(h => /security.?id/i.test(h));
-  const iSymbol   = header.findIndex(h => /trading.?symbol|sym_name|symbol/i.test(h));
-  const iSeg      = header.findIndex(h => /segment|exch_seg|exchange/i.test(h));
-
-  if (iSecurity < 0 || iSymbol < 0) {
-    throw new Error(`[Dhan] Instrument master format changed — headers: ${header.join(',')}`);
-  }
+  // Dhan CSV columns (0-indexed):
+  //  0: SEM_EXM_EXCH_ID   — exchange  (NSE / BSE / MCX)
+  //  1: SEM_SEGMENT        — segment   (E=NSE equity, D=derivatives, C=currency)
+  //  2: SEM_SMST_SECURITY_ID — Dhan numeric security ID  ← what we need
+  //  3: SEM_INSTRUMENT_NAME  — EQUITY / FUTSTK / OPTSTK / …
+  //  5: SEM_TRADING_SYMBOL   — trading symbol (e.g. SBIN, RELIANCE, NIFTY-Dec2026-FUT)
+  // 14: SEM_SERIES           — EQ for equity cash segment
 
   const bySymbol = new Map();
+
   for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(',').map(c => c.trim().replace(/"/g, ''));
-    const seg      = iSeg >= 0 ? (cols[iSeg] ?? '').toUpperCase() : '';
-    const symbol   = (cols[iSymbol] ?? '').toUpperCase();
-    const secId    = cols[iSecurity] ?? '';
+    const line = lines[i];
+    if (!line) continue;
+    const cols = line.split(',');
+
+    const exch   = cols[0] ?? '';
+    const seg    = cols[1] ?? '';
+    const secId  = cols[2] ?? '';
+    const instr  = (cols[3] ?? '').toUpperCase();
+    const symbol = (cols[5] ?? '').toUpperCase();
+    const series = (cols[14] ?? '').toUpperCase();
+
     if (!symbol || !secId) continue;
-    // Prefer NSE_EQ; don't overwrite if already set from NSE_EQ
-    if (!bySymbol.has(symbol) || seg === 'NSE_EQ') {
+
+    // Only index NSE equity cash segment instruments
+    // NSE equity: exchange=NSE, segment=E, instrumentName=EQUITY, series=EQ
+    if (exch === 'NSE' && seg === 'E' && instr === 'EQUITY' && series === 'EQ') {
       bySymbol.set(symbol, secId);
-    }
-    // Also index without exchange suffix (e.g. "RELIANCE-EQ" → "RELIANCE")
-    const bare = symbol.replace(/-EQ$/, '');
-    if (bare !== symbol && !bySymbol.has(bare)) {
-      bySymbol.set(bare, secId);
+      // Also index without exchange suffix (e.g. "SBIN-EQ" → "SBIN")
+      const bare = symbol.replace(/-EQ$/, '');
+      if (bare !== symbol) bySymbol.set(bare, secId);
     }
   }
 
   _master = { expiresAt: Date.now() + 12 * 60 * 60 * 1000, bySymbol };
-  console.log(`[Dhan] 📦 Loaded instrument master (${bySymbol.size} symbols)`);
+  console.log(`[Dhan] 📦 Loaded instrument master (${bySymbol.size} NSE equity symbols)`);
   return bySymbol;
 }
 
