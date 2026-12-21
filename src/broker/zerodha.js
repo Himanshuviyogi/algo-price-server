@@ -189,12 +189,19 @@ async function placeOrderForUser({
 
   const d = res.data;
   if (res.status >= 400 || d?.status !== 'success' || !d?.data?.order_id) {
-    const msg = d?.message ?? d?.error_type ?? JSON.stringify(d).slice(0, 200);
     // Token expired
     if (res.status === 403 || d?.error_type === 'TokenException') {
       invalidateSession(userId);
       throw new Error('Zerodha session expired — please log in again from the app');
     }
+    // Extract the most descriptive message Zerodha provides.
+    // Kite API returns: { status, message, error_type, data }
+    // message is usually the human-readable reason (e.g. "Insufficient funds",
+    // "Your order price is outside the circuit limit range").
+    const msg =
+      d?.message ??
+      d?.error_type ??
+      (d ? JSON.stringify(d).slice(0, 300) : `HTTP ${res.status}`);
     throw new Error(`Zerodha order rejected: ${msg}`);
   }
 

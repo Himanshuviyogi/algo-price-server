@@ -91,10 +91,10 @@ async function exchangeToken({ appId, appSecret, authCode }, localAddress = null
  * Build the Fyers OAuth login URL the user opens in WebView.
  * state encodes the Firebase UID so the callback knows which user to update.
  */
-function buildLoginUrl({ appId, redirectUri, uid }) {
+function buildLoginUrl({ appId, uid }) {
   const params = new URLSearchParams({
     client_id:     appId,
-    redirect_uri:  redirectUri,
+    redirect_uri:  'http://localhost/oauth/callback/fyers',
     response_type: 'code',
     state:         uid,
   });
@@ -188,12 +188,17 @@ async function placeOrderForUser({
 
   const d = res.data;
   if (res.status >= 400 || d?.s !== 'ok' || !d?.id) {
-    const msg = d?.message ?? d?.errmsg ?? JSON.stringify(d).slice(0, 200);
     // Token expired
     if (d?.code === -8 || d?.code === -15 || d?.code === -16 || d?.code === -17 || res.status === 401) {
       invalidateSession(userId);
       throw new Error('Fyers session expired — please log in again from the app');
     }
+    // Fyers returns: { s, code, message } on errors.
+    // message is the human-readable reason.
+    const msg =
+      d?.message ??
+      d?.errmsg ??
+      (d ? JSON.stringify(d).slice(0, 300) : `HTTP ${res.status}`);
     throw new Error(`Fyers order rejected: ${msg}`);
   }
 
