@@ -1160,6 +1160,92 @@ app.get('/oauth/login/fyers', async (req, res) => {
 
 const OAUTH_SUCCESS_URL = `${config.server.publicUrl}/oauth/success`;
 
+// ── POST /oauth/exchange/zerodha ──────────────────────────────────────────────
+// Called directly by the Flutter app (not the browser) after the WebView
+// intercepts the callback redirect and extracts the request_token from the URL.
+// This avoids the mobile device needing to reach the server as a browser target.
+app.post('/oauth/exchange/zerodha', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    await verifyToken(idToken); // validates Firebase token
+
+    const { uid, request_token } = req.body;
+    if (!uid || !request_token) {
+      return res.status(400).json({ success: false, error: 'uid and request_token are required' });
+    }
+
+    const snap = await admin.firestore()
+      .collection('users').doc(uid)
+      .collection('broker_connections').doc('zerodha').get();
+    if (!snap.exists) {
+      return res.status(404).json({ success: false, error: 'Zerodha credentials not found — save API key first' });
+    }
+
+    const { api_key, api_secret } = snap.data();
+    const zerodha = require('./broker/zerodha');
+    const { accessToken, userId: kiteUserId } = await zerodha.exchangeToken({
+      apiKey: api_key, apiSecret: api_secret, requestToken: request_token,
+    });
+    const expiresAt = zerodha._tokenExpiresAt();
+
+    await snap.ref.update({
+      access_token:     accessToken,
+      token_expires_at: expiresAt,
+      kite_user_id:     kiteUserId ?? null,
+      is_connected:     true,
+      last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    console.log(`[OAuth/Zerodha] ✅ Token exchanged (mobile flow) for user ${uid}`);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[OAuth/Zerodha] Exchange error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── POST /oauth/exchange/fyers ────────────────────────────────────────────────
+app.post('/oauth/exchange/fyers', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    await verifyToken(idToken);
+
+    const { uid, auth_code } = req.body;
+    if (!uid || !auth_code) {
+      return res.status(400).json({ success: false, error: 'uid and auth_code are required' });
+    }
+
+    const snap = await admin.firestore()
+      .collection('users').doc(uid)
+      .collection('broker_connections').doc('fyers').get();
+    if (!snap.exists) {
+      return res.status(404).json({ success: false, error: 'Fyers credentials not found — save App ID first' });
+    }
+
+    const { app_id, app_secret } = snap.data();
+    const fyers = require('./broker/fyers');
+    const { accessToken } = await fyers.exchangeToken({
+      appId: app_id, appSecret: app_secret, authCode: auth_code,
+    });
+    const expiresAt = fyers._tokenExpiresAt();
+
+    await snap.ref.update({
+      access_token:     accessToken,
+      token_expires_at: expiresAt,
+      is_connected:     true,
+      last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    console.log(`[OAuth/Fyers] ✅ Token exchanged (mobile flow) for user ${uid}`);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[OAuth/Fyers] Exchange error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/oauth/callback/zerodha', async (req, res) => {
   const { request_token, state: uid, action } = req.query;
   if (action === 'login_failed' || !request_token || !uid) {
