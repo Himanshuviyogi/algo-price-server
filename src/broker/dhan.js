@@ -183,6 +183,7 @@ async function placeOrderForUser({
     afterMarketOrder:  false,
   };
 
+  console.log(`[Dhan] Placing order for user ${userId}: ${action} ${quantity}x${symbol} securityId=${securityId} outboundIp=${sess.localAddress || 'server-default'}`);
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
     axios.post(`${DHAN_BASE}/orders`, body, {
       headers: {
@@ -198,8 +199,20 @@ async function placeOrderForUser({
 
   const d = res.data;
   if (res.status >= 400 || !d?.orderId) {
-    const msg = d?.errorMessage ?? d?.message ?? JSON.stringify(d).slice(0, 200);
-    throw new Error(`Dhan order rejected: ${msg}`);
+    const code = d?.errorCode ?? d?.errorcode ?? '';
+    const msg  = d?.errorMessage ?? d?.message ?? JSON.stringify(d).slice(0, 300);
+    console.error(
+      `[Dhan] ❌ Order failed for user ${userId}: ` +
+      `HTTP ${res.status} errorCode=${code} message=${msg}`
+    );
+    // DH-911 = static IP not whitelisted — give a clear actionable message
+    if (code === 'DH-911') {
+      throw new Error(
+        `Dhan rejected the order: IP ${sess.localAddress || '(server default)'} is not whitelisted. ` +
+        `Please whitelist your server IP (31.172.87.141) in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
+      );
+    }
+    throw new Error(`Dhan order rejected [${code}]: ${msg}`);
   }
 
   console.log(`[Dhan] ✅ Order placed for user ${userId}: ${action} ${quantity}×${symbol} → orderId=${d.orderId}`);
