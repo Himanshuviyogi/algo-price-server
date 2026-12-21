@@ -155,16 +155,22 @@ async function placeOrderForUser({
 }) {
   const sess = await getSessionForUser(userId, creds);
 
+  const mappedOrderType = _mapOrderType(orderType);
+
+  // For MARKET orders Zerodha requires price=0. Guard against a stale
+  // limit price being passed in — it would land below circuit and reject.
+  const effectivePrice = mappedOrderType === 'MARKET' ? 0 : (price ?? 0);
+
   const params = new URLSearchParams({
-    tradingsymbol:   symbol.toUpperCase(),
-    exchange:        'NSE',
+    tradingsymbol:    symbol.toUpperCase(),
+    exchange:         'NSE',
     transaction_type: action.toUpperCase(),
-    order_type:      _mapOrderType(orderType),
-    product:         _mapProduct(productType),
-    quantity:        String(quantity),
-    price:           String(price ?? 0),
-    trigger_price:   String(triggerPrice ?? 0),
-    validity:        validity.toUpperCase(),
+    order_type:       mappedOrderType,
+    product:          _mapProduct(productType),
+    quantity:         String(quantity),
+    price:            String(effectivePrice),
+    trigger_price:    String(triggerPrice ?? 0),
+    validity:         validity.toUpperCase(),
   });
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
