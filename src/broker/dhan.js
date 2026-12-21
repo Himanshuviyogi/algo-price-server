@@ -5,13 +5,74 @@
  * Firestore fields: client_id, access_token
  *
  * Dhan API v2: https://api.dhan.co/v2
+ *
+ * IMPORTANT: Dhan requires a numeric securityId (instrument ID), not the
+ * trading symbol string. We download Dhan's instrument master CSV daily
+ * and build a symbol → securityId lookup.
  */
 
-const axios   = require('axios');
-const crypto  = require('crypto');
+const axios  = require('axios');
+const crypto = require('crypto');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
-const DHAN_BASE = 'https://api.dhan.co/v2';
+const DHAN_BASE   = 'https://api.dhan.co/v2';
+const MASTER_URL  = 'https://images.dhan.co/api-data/api-scrip-master.csv';
+
+// ── Instrument master ─────────────────────────────────────────────────────────
+// Downloads Dhan's CSV master and builds symbol → securityId map.
+// Cached 12 hours (refreshed once per trading session).
+
+let _master = { expiresAt: 0, bySymbol: new Map() };
+
+async function _loadMaster(force = false) {
+  if (!force && Date.now() < _master.expiresAt) return _master.bySymbol;
+
+  const res = await axios.get(MASTER_URL, { responseType: 'text', timeout: 30_000 });
+  const lines = res.data.split('\n');
+  const header = lines[0].split(',').map(h => h.trim().replace(/"/g, ''));
+
+  // Column indices — Dhan CSV headers (may vary, detect dynamically)
+  const iSecurity = header.findIndex(h => /security.?id/i.test(h));
+  const iSymbol   = header.findIndex(h => /trading.?symbol|sym_name|symbol/i.test(h));
+  const iSeg      = header.findIndex(h => /segment|exch_seg|exchange/i.test(h));
+
+  if (iSecurity < 0 || iSymbol < 0) {
+    throw new Error(`[Dhan] Instrument master format changed — headers: ${header.join(',')}`);
+  }
+
+  const bySymbol = new Map();
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(',').map(c => c.trim().replace(/"/g, ''));
+    const seg      = iSeg >= 0 ? (cols[iSeg] ?? '').toUpperCase() : '';
+    const symbol   = (cols[iSymbol] ?? '').toUpperCase();
+    const secId    = cols[iSecurity] ?? '';
+    if (!symbol || !secId) continue;
+    // Prefer NSE_EQ; don't overwrite if already set from NSE_EQ
+    if (!bySymbol.has(symbol) || seg === 'NSE_EQ') {
+      bySymbol.set(symbol, secId);
+    }
+    // Also index without exchange suffix (e.g. "RELIANCE-EQ" → "RELIANCE")
+    const bare = symbol.replace(/-EQ$/, '');
+    if (bare !== symbol && !bySymbol.has(bare)) {
+      bySymbol.set(bare, secId);
+    }
+  }
+
+  _master = { expiresAt: Date.now() + 12 * 60 * 60 * 1000, bySymbol };
+  console.log(`[Dhan] 📦 Loaded instrument master (${bySymbol.size} symbols)`);
+  return bySymbol;
+}
+
+async function _getSecurityId(symbol) {
+  try {
+    const map = await _loadMaster();
+    const raw = symbol.toUpperCase();
+    return map.get(raw) ?? map.get(raw.replace(/-EQ$/, '')) ?? null;
+  } catch (err) {
+    console.error(`[Dhan] Instrument master load failed: ${err.message}`);
+    return null;
+  }
+}
 
 // ── Session cache ─────────────────────────────────────────────────────────────
 const _sessionCache = new Map();
@@ -97,6 +158,15 @@ async function placeOrderForUser({
 }) {
   const sess = await getSessionForUser(userId, creds);
 
+  // Dhan requires numeric securityId — resolve from instrument master
+  const securityId = await _getSecurityId(symbol);
+  if (!securityId) {
+    throw new Error(
+      `Dhan: no securityId found for symbol "${symbol}". ` +
+      `Check that the symbol exists on Dhan's instrument master.`
+    );
+  }
+
   const body = {
     dhanClientId:      sess.clientId,
     transactionType:   action.toUpperCase(),
@@ -105,7 +175,7 @@ async function placeOrderForUser({
     orderType:         _mapOrderType(orderType),
     validity:          validity.toUpperCase(),
     tradingSymbol:     symbol.toUpperCase(),
-    securityId:        symbol.toUpperCase(),
+    securityId:        String(securityId),   // ← numeric ID required by Dhan
     quantity:          Number(quantity),
     price:             Number(price ?? 0),
     triggerPrice:      Number(triggerPrice ?? 0),
