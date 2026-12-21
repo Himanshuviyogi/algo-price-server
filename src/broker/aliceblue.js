@@ -39,14 +39,12 @@ async function loginWithCreds({ clientId, apiKey, totpSecret }, localAddress = n
   const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
   const userData = _sha256(clientId + apiKey + totp);
 
-  const res = await withIpFallback(null, localAddress, (addr) =>
-    axios.post(`${AB_BASE}/customer/getUserSID`, { userId: clientId, userData }, {
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      timeout: 15_000,
-      validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
-    })
-  );
+  const res = await axios.post(`${AB_BASE}/customer/getUserSID`, { userId: clientId, userData }, {
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    timeout: 15_000,
+    validateStatus: () => true,
+    ...(localAddress && { localAddress }),
+  });
 
   const d = res.data;
   if (res.status >= 400 || d?.stat !== 'Ok' || !d?.sessionID) {

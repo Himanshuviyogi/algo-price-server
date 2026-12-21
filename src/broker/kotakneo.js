@@ -35,22 +35,20 @@ async function loginWithCreds({ consumerKey, consumerSecret, mobile, pin, totpSe
   const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
 
   // Step 1: userid login
-  const step1 = await withIpFallback(null, localAddress, (addr) =>
-    axios.post(`${KN_BASE}/session/1.0/session/login/userid`,
-      { mobileNumber: String(mobile), password: String(pin) },
-      {
-        headers: {
-          'consumerKey': consumerKey,
-          'ip':          localAddress || '127.0.0.1',
-          'appId':       'kotak_neo_web',
-          'Content-Type': 'application/json',
-          'Accept':       'application/json',
-        },
-        timeout: 15_000,
-        validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
-      }
-    )
+  const step1 = await axios.post(`${KN_BASE}/session/1.0/session/login/userid`,
+    { mobileNumber: String(mobile), password: String(pin) },
+    {
+      headers: {
+        'consumerKey': consumerKey,
+        'ip':          localAddress || '127.0.0.1',
+        'appId':       'kotak_neo_web',
+        'Content-Type': 'application/json',
+        'Accept':       'application/json',
+      },
+      timeout: 15_000,
+      validateStatus: () => true,
+      ...(localAddress && { localAddress }),
+    }
   );
 
   const s1 = step1.data?.data ?? step1.data;
@@ -62,22 +60,20 @@ async function loginWithCreds({ consumerKey, consumerSecret, mobile, pin, totpSe
   const { token: step1Token, sid, rid } = s1;
 
   // Step 2: TOTP verification
-  const step2 = await withIpFallback(null, localAddress, (addr) =>
-    axios.post(`${KN_BASE}/session/1.0/session/2fa/totp`,
-      { mobileNumber: String(mobile), totp },
-      {
-        headers: {
-          'Authorization': `Bearer ${step1Token}`,
-          'sid':           sid ?? '',
-          'rid':           rid ?? '',
-          'Content-Type':  'application/json',
-          'Accept':        'application/json',
-        },
-        timeout: 15_000,
-        validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
-      }
-    )
+  const step2 = await axios.post(`${KN_BASE}/session/1.0/session/2fa/totp`,
+    { mobileNumber: String(mobile), totp },
+    {
+      headers: {
+        'Authorization': `Bearer ${step1Token}`,
+        'sid':           sid ?? '',
+        'rid':           rid ?? '',
+        'Content-Type':  'application/json',
+        'Accept':        'application/json',
+      },
+      timeout: 15_000,
+      validateStatus: () => true,
+      ...(localAddress && { localAddress }),
+    }
   );
 
   const s2 = step2.data?.data ?? step2.data;

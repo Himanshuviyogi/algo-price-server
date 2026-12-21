@@ -33,18 +33,16 @@ async function loginWithCreds({ clientId, apiKey }, localAddress = null) {
     throw new Error('MStock credentials incomplete — client_id and api_key are required');
   }
 
-  const res = await withIpFallback(null, localAddress, (addr) =>
-    axios.get(`${MS_BASE}/api/v1/user/profile`, {
-      headers: {
-        'X-Mirae-API-Key': apiKey,
-        'X-ClientCode':    clientId,
-        'Accept':          'application/json',
-      },
-      timeout: 15_000,
-      validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
-    })
-  );
+  const res = await axios.get(`${MS_BASE}/api/v1/user/profile`, {
+    headers: {
+      'X-Mirae-API-Key': apiKey,
+      'X-ClientCode':    clientId,
+      'Accept':          'application/json',
+    },
+    timeout: 15_000,
+    validateStatus: () => true,
+    ...(localAddress && { localAddress }),
+  });
 
   if (res.status === 401 || res.status === 403) {
     throw new Error('MStock API key is invalid or not authorised for this client ID');

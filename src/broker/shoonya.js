@@ -59,17 +59,15 @@ async function loginWithCreds({ clientId, pin, totpSecret, vendorCode, apiSecret
     vc:         vendorCode,
   };
 
-  const res = await withIpFallback(null, localAddress, (addr) =>
-    axios.post(SH_LOGIN, _jdata(payload), {
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept':       'application/json',
-      },
-      timeout: 15_000,
-      validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
-    })
-  );
+  const res = await axios.post(SH_LOGIN, _jdata(payload), {
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Accept':       'application/json',
+    },
+    timeout: 15_000,
+    validateStatus: () => true,
+    ...(localAddress && { localAddress }),
+  });
 
   const d = res.data;
   if (res.status >= 400 || d?.stat !== 'Ok' || !d?.susertoken) {

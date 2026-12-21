@@ -35,18 +35,16 @@ async function loginWithCreds({ clientId, accessToken }, localAddress = null) {
     throw new Error('Groww credentials incomplete — client_id and access_token are required');
   }
 
-  const res = await withIpFallback(null, localAddress, (addr) =>
-    axios.get('https://groww.in/v1/api/user/profile', {
-      headers: {
-        'Authorization': `Bearer ${accessToken}`,
-        'Content-Type':  'application/json',
-        'Accept':        'application/json',
-      },
-      timeout: 15_000,
-      validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
-    })
-  );
+  const res = await axios.get('https://groww.in/v1/api/user/profile', {
+    headers: {
+      'Authorization': `Bearer ${accessToken}`,
+      'Content-Type':  'application/json',
+      'Accept':        'application/json',
+    },
+    timeout: 15_000,
+    validateStatus: () => true,
+    ...(localAddress && { localAddress }),
+  });
 
   if (res.status === 401 || res.status === 403) {
     throw new Error('Groww access token is invalid or expired — please regenerate from the Groww app');
