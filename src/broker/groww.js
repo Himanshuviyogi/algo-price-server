@@ -8,7 +8,7 @@
  * Token endpoint: POST https://api.groww.in/v1/token/api/access
  *   Header:  Authorization: Bearer {API_KEY}   (Bearer prefix required, same as other endpoints)
  *   Body:    { key_type: "approval", checksum: SHA256(secret+timestamp), timestamp }
- *   Returns: { status: "SUCCESS", payload: { token, expiry, ... } }
+ *   Returns: { token, expiry }  (top-level, no payload wrapper)
  *
  * Groww Trade API v1: https://groww.in/trade-api/docs/curl
  */
@@ -132,8 +132,9 @@ async function placeOrderForUser({
 }) {
   const sess = await getSessionForUser(userId, creds);  // auto-generates token
 
-  // order_reference_id: required, 8–20 alphanumeric chars with at most two hyphens
-  const orderRefId = `GW-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  // order_reference_id: 8–20 alphanumeric chars, at most two hyphens.
+  // Use last 10 digits of epoch ms + 4-digit random = 14 chars, always within limit.
+  const orderRefId = `GW${String(Date.now()).slice(-10)}${String(Math.floor(Math.random() * 9000) + 1000)}`;
 
   const body = {
     trading_symbol:    symbol.toUpperCase(),
@@ -195,11 +196,12 @@ async function getOrderStatus(orderId, userId, creds) {
   const o = res.data;
   if (!o || o.status === 'FAILURE') return null;
 
-  const raw = (o.order_status ?? '').toLowerCase();
-  const status = raw.includes('reject') ? 'rejected'
-    : raw.includes('complete') || raw.includes('traded') || raw === 'executed' ? 'complete'
-    : raw.includes('cancel') ? 'cancelled'
-    : raw.includes('transit') || raw.includes('pending') ? 'pending'
+  const raw = (o.order_status ?? '').toUpperCase();
+  const status =
+      ['REJECTED', 'FAILED'].includes(raw)                                        ? 'rejected'
+    : ['COMPLETED', 'EXECUTED', 'DELIVERY_AWAITED'].includes(raw)                 ? 'complete'
+    : ['CANCELLED', 'CANCELLATION_REQUESTED'].includes(raw)                       ? 'cancelled'
+    : ['ACKED', 'APPROVED', 'NEW', 'TRIGGER_PENDING', 'MODIFICATION_REQUESTED'].includes(raw) ? 'open'
     : 'open';
 
   return {
