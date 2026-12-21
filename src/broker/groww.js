@@ -69,8 +69,12 @@ async function _generateToken(apiKey, apiSecret, localAddress = null) {
     throw new Error(`Groww API error (HTTP ${res.status})`);
   }
 
-  const token = d?.payload?.token;
-  if (!token) throw new Error('Groww returned no token in response');
+  // Response is { token, expiry } at the top level (confirmed from official SDK source).
+  // The JSON schema doc incorrectly showed it nested under payload.
+  const token = d?.token ?? d?.payload?.token;
+  if (!token) {
+    throw new Error(`Groww returned no token. HTTP ${res.status} — ${JSON.stringify(d).slice(0, 300)}`);
+  }
   return token;
 }
 
