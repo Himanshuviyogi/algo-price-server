@@ -132,6 +132,26 @@ app.get('/health', (req, res) => {
   });
 });
 
+// GET /server-ip — returns the server's actual outbound IP.
+// Used by the Flutter app and admin panel to show users the correct IP to whitelist.
+// Cached 10 minutes — outbound IP rarely changes on a VPS.
+let _outboundIpCache = { ip: null, expiresAt: 0 };
+app.get('/server-ip', async (req, res) => {
+  try {
+    if (_outboundIpCache.ip && Date.now() < _outboundIpCache.expiresAt) {
+      return res.json({ ip: _outboundIpCache.ip, cached: true });
+    }
+    const r = await axios.get('https://api.ipify.org?format=json', { timeout: 8_000 });
+    const ip = r.data?.ip ?? null;
+    if (ip) _outboundIpCache = { ip, expiresAt: Date.now() + 10 * 60 * 1000 };
+    res.json({ ip, cached: false });
+  } catch (err) {
+    // Fall back to env-configured public URL host if ipify is unreachable
+    const fallback = (process.env.OUTBOUND_IP || '').trim() || null;
+    res.json({ ip: fallback, cached: false, error: err.message });
+  }
+});
+
 // Snapshot endpoint — returns all current prices (for cold-start in Flutter)
 app.get('/prices', (req, res) => {
   res.json(priceCache.getAll());

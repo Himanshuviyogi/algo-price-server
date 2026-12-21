@@ -215,7 +215,7 @@ async function placeOrderForUser({
     if (code === 'DH-911') {
       throw new Error(
         `Dhan rejected the order: IP ${sess.localAddress || '(server default)'} is not whitelisted. ` +
-        `Please whitelist your server IP (31.172.87.141) in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
+        `Please whitelist your server IP (103.147.160.74) in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
       );
     }
     throw new Error(`Dhan order rejected [${code}]: ${msg}`);
