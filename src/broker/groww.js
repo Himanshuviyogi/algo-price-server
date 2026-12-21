@@ -116,13 +116,13 @@ async function getSessionForUser(userId, creds) {
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
 function _mapProduct(p) {
-  const m = { MIS: 'INTRADAY', INTRADAY: 'INTRADAY', CNC: 'DELIVERY', NRML: 'CARRY_FORWARD' };
-  return m[(p ?? 'MIS').toUpperCase()] ?? 'INTRADAY';
+  const m = { MIS: 'MIS', INTRADAY: 'MIS', CNC: 'CNC', DELIVERY: 'CNC', NRML: 'NRML', CARRY_FORWARD: 'NRML' };
+  return m[(p ?? 'MIS').toUpperCase()] ?? 'MIS';
 }
 
 function _mapOrderType(t) {
-  const m = { LIMIT: 'LIMIT_ORDER', MARKET: 'MARKET_ORDER', SL: 'STOP_LOSS_LIMIT', 'SL-M': 'STOP_LOSS_MARKET' };
-  return m[(t ?? 'LIMIT').toUpperCase()] ?? 'LIMIT_ORDER';
+  const m = { LIMIT: 'LIMIT', MARKET: 'MARKET', SL: 'SL', 'SL-M': 'SL_M' };
+  return m[(t ?? 'LIMIT').toUpperCase()] ?? 'LIMIT';
 }
 
 // ── placeOrderForUser ─────────────────────────────────────────────────────────
