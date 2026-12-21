@@ -1365,9 +1365,9 @@ app.post('/broker/verify/groww', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('groww').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
-    if (!d.client_id || !d.access_token) return res.status(400).json({ success: false, error: 'client_id and access_token are required' });
+    if (!d.api_key || !d.api_secret) return res.status(400).json({ success: false, error: 'api_key and api_secret are required' });
     const groww = require('./broker/groww');
-    try { await groww.loginWithCreds({ clientId: d.client_id, accessToken: d.access_token }); }
+    try { await groww.loginWithCreds({ apiKey: d.api_key, apiSecret: d.api_secret }); }
     catch (e) { return res.json({ success: false, error: e.message }); }
     await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
     console.log(`[BrokerVerify] ✅ Groww verified for ${uid}`);

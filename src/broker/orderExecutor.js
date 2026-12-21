@@ -127,7 +127,7 @@ async function _getActiveBroker(userId) {
     if (b.brokerId === 'shoonya')    return !!(b.data.client_id && b.data.pin && b.data.totp_secret && b.data.vendor_code && b.data.api_secret);
     if (b.brokerId === 'zerodha')    return !!(b.data.api_key && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());
     if (b.brokerId === 'fyers')      return !!(b.data.app_id && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());
-    if (b.brokerId === 'groww')      return !!(b.data.client_id && b.data.access_token);
+    if (b.brokerId === 'groww')      return !!(b.data.api_key && b.data.api_secret);
     return !!(b.data.client_id && b.data.totp_secret && b.data.pin); // angel_one
   });
   if (docWithCreds) {
@@ -676,7 +676,7 @@ async function placeOrder({
       shoonya:    { adapter: shoonya,    buildCreds: (d) => ({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }) },
       zerodha:    { adapter: zerodha,    buildCreds: (d) => ({ apiKey: d.api_key, apiSecret: d.api_secret, accessToken: d.access_token, tokenExpiresAt: d.token_expires_at }) },
       fyers:      { adapter: fyers,      buildCreds: (d) => ({ appId: d.app_id, appSecret: d.app_secret, accessToken: d.access_token, tokenExpiresAt: d.token_expires_at }) },
-      groww:      { adapter: groww,      buildCreds: (d) => ({ clientId: d.client_id, accessToken: d.access_token }) },
+      groww:      { adapter: groww,      buildCreds: (d) => ({ apiKey: d.api_key, apiSecret: d.api_secret }) },
     };
 
     if (_thirdPartyBrokers[brokerId]) {

@@ -1,9 +1,14 @@
 /**
  * groww.js — Groww broker adapter
  * ─────────────────────────────────
- * Auth: Access token (daily) — same pattern as Dhan.
- * User generates from: Groww app → Profile → Trade API → Generate Token
- * Firestore fields: client_id, access_token
+ * Auth: Approach 2 — API Key + Secret (server auto-generates a daily token).
+ * User obtains from: groww.in/trade-api → Generate API Keys → copy Key + Secret
+ * Firestore fields: api_key, api_secret
+ *
+ * Token endpoint: POST https://api.groww.in/v1/token/api/access
+ *   Header:  Authorization: {API_KEY}   (raw key, NOT "Bearer ...")
+ *   Body:    { key_type: "approval", checksum: SHA256(secret+timestamp), timestamp }
+ *   Returns: { status: "SUCCESS", payload: { token, expiry, ... } }
  *
  * Groww Trade API v1: https://groww.in/trade-api/docs/curl
  */
@@ -12,56 +17,79 @@ const axios  = require('axios');
 const crypto = require('crypto');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
-const GROWW_BASE = 'https://groww.in/v1/api/trade/contract';
+const GROWW_BASE       = 'https://api.groww.in/v1';
+const TOKEN_ENDPOINT   = `${GROWW_BASE}/token/api/access`;
 
 // ── Session cache ─────────────────────────────────────────────────────────────
 const _sessionCache = new Map();
-const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (tokens are daily)
+// Tokens expire daily at 06:00 IST. Cache for 5.5 hours so we re-fetch well
+// before expiry, while avoiding hammering the token endpoint on every order.
+const SESSION_TTL_MS = 5.5 * 60 * 60 * 1000;
 
 const _credsFingerprint = (c) =>
   crypto.createHash('sha256')
-    .update(`${c.clientId}|${c.accessToken}`)
+    .update(`${c.apiKey}|${c.apiSecret}`)
     .digest('hex').slice(0, 16);
 
 function invalidateSession(userId) {
   _sessionCache.delete(userId);
 }
 
-// ── loginWithCreds ────────────────────────────────────────────────────────────
-// Groww has no login endpoint — the access token IS the bearer token.
-// Validate by calling the user profile endpoint.
-async function loginWithCreds({ clientId, accessToken }, localAddress = null) {
-  if (!clientId || !accessToken) {
-    throw new Error('Groww credentials incomplete — client_id and access_token are required');
-  }
+// ── _generateToken ────────────────────────────────────────────────────────────
+// Calls POST /v1/token/api/access with the approval (API Key + Secret) flow.
+// The checksum is SHA256(apiSecret + timestamp_epoch_seconds).
+async function _generateToken(apiKey, apiSecret, localAddress = null) {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const checksum  = crypto.createHash('sha256')
+    .update(apiSecret + timestamp)
+    .digest('hex');
 
-  const res = await axios.get('https://groww.in/v1/api/user/profile', {
+  const res = await axios.post(TOKEN_ENDPOINT, {
+    key_type:  'approval',
+    checksum,
+    timestamp,
+  }, {
     headers: {
-      'Authorization': `Bearer ${accessToken}`,
-      'Content-Type':  'application/json',
-      'Accept':        'application/json',
+      'Authorization':  apiKey,   // raw API key — NOT "Bearer ..."
+      'Content-Type':   'application/json',
+      'Accept':         'application/json',
+      'X-API-VERSION':  '1.0',
     },
     timeout: 15_000,
     validateStatus: () => true,
     ...(localAddress && { localAddress }),
   });
 
-  if (res.status === 401 || res.status === 403) {
-    throw new Error('Groww access token is invalid or expired — please regenerate from the Groww app');
+  const d = res.data;
+  if (res.status === 401 || res.status === 403 || d?.status === 'FAILURE') {
+    const msg = d?.error?.message ?? d?.message ?? `HTTP ${res.status}`;
+    throw new Error(`Groww token generation failed — ${msg}. Check your API Key and Secret.`);
   }
   if (res.status >= 500) {
     throw new Error(`Groww API error (HTTP ${res.status})`);
   }
 
-  return { accessToken, clientId };
+  const token = d?.payload?.token;
+  if (!token) throw new Error('Groww returned no token in response');
+  return token;
+}
+
+// ── loginWithCreds ────────────────────────────────────────────────────────────
+// Generates a fresh access token using API Key + Secret and validates it.
+async function loginWithCreds({ apiKey, apiSecret }, localAddress = null) {
+  if (!apiKey || !apiSecret) {
+    throw new Error('Groww credentials incomplete — api_key and api_secret are required');
+  }
+  const accessToken = await _generateToken(apiKey, apiSecret, localAddress);
+  return { accessToken, apiKey };
 }
 
 // ── getSessionForUser ─────────────────────────────────────────────────────────
 async function getSessionForUser(userId, creds) {
-  const fp = _credsFingerprint(creds);
+  const fp     = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { accessToken: cached.accessToken, clientId: cached.clientId, localAddress: cached.localAddress };
+    return { accessToken: cached.accessToken, localAddress: cached.localAddress };
   }
 
   const localAddress = await getOutboundIp(userId);
@@ -72,15 +100,14 @@ async function getSessionForUser(userId, creds) {
 
   _sessionCache.set(userId, {
     accessToken:  session.accessToken,
-    clientId:     session.clientId,
     credsHash:    fp,
     localAddress: effectiveAddr,
     expiresAt:    Date.now() + SESSION_TTL_MS,
   });
 
-  console.log(`[Groww] ✅ Session created for user ${userId} — client ${creds.clientId}` +
+  console.log(`[Groww] ✅ Session created for user ${userId}` +
     (effectiveAddr ? ` outboundIp=${effectiveAddr}` : ''));
-  return { accessToken: session.accessToken, clientId: session.clientId, localAddress: effectiveAddr };
+  return { accessToken: session.accessToken, localAddress: effectiveAddr };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -99,27 +126,32 @@ async function placeOrderForUser({
   userId, creds, symbol, action, orderType, quantity,
   price = 0, triggerPrice = 0, productType = 'MIS', validity = 'DAY',
 }) {
-  const sess = await getSessionForUser(userId, creds);
+  const sess = await getSessionForUser(userId, creds);  // auto-generates token
+
+  // order_reference_id: required, 8–20 alphanumeric chars with at most two hyphens
+  const orderRefId = `GW-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
   const body = {
-    trading_symbol:   symbol.toUpperCase(),
-    exchange:         'NSE',
-    segment:          'CASH',
-    transaction_type: action.toUpperCase(),
-    order_type:       _mapOrderType(orderType),
-    product:          _mapProduct(productType),
-    quantity:         Number(quantity),
-    price:            Number(price ?? 0),
-    trigger_price:    Number(triggerPrice ?? 0),
-    validity:         validity.toUpperCase(),
+    trading_symbol:    symbol.toUpperCase(),
+    exchange:          'NSE',
+    segment:           'CASH',
+    transaction_type:  action.toUpperCase(),
+    order_type:        _mapOrderType(orderType),
+    product:           _mapProduct(productType),
+    quantity:          Number(quantity),
+    price:             Number(price ?? 0),
+    trigger_price:     Number(triggerPrice ?? 0),
+    validity:          validity.toUpperCase(),
+    order_reference_id: orderRefId,
   };
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
-    axios.post(`${GROWW_BASE}/v1/order`, body, {
+    axios.post(`${GROWW_BASE}/order/create`, body, {
       headers: {
-        'Authorization': `Bearer ${sess.accessToken}`,
-        'Content-Type':  'application/json',
-        'Accept':        'application/json',
+        'Authorization':  `Bearer ${sess.accessToken}`,
+        'Content-Type':   'application/json',
+        'Accept':         'application/json',
+        'X-API-VERSION':  '1.0',
       },
       timeout: 15_000,
       validateStatus: () => true,
@@ -128,12 +160,12 @@ async function placeOrderForUser({
   );
 
   const d = res.data;
-  if (res.status >= 400 || !d?.payload?.growwOrderId) {
+  if (res.status >= 400 || d?.status === 'FAILURE' || !d?.groww_order_id) {
     const msg = d?.error?.message ?? d?.message ?? JSON.stringify(d).slice(0, 200);
     throw new Error(`Groww order rejected: ${msg}`);
   }
 
-  const orderId = String(d.payload.growwOrderId);
+  const orderId = String(d.groww_order_id);
   console.log(`[Groww] ✅ Order placed for user ${userId}: ${action} ${quantity}×${symbol} → orderId=${orderId}`);
   return { orderId };
 }
@@ -143,10 +175,12 @@ async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
-    axios.get(`${GROWW_BASE}/v1/order/${orderId}`, {
+    axios.get(`${GROWW_BASE}/order/status/${orderId}`, {
+      params: { segment: 'CASH' },
       headers: {
-        'Authorization': `Bearer ${sess.accessToken}`,
-        'Accept':        'application/json',
+        'Authorization':  `Bearer ${sess.accessToken}`,
+        'Accept':         'application/json',
+        'X-API-VERSION':  '1.0',
       },
       timeout: 10_000,
       validateStatus: () => true,
@@ -154,10 +188,10 @@ async function getOrderStatus(orderId, userId, creds) {
     })
   );
 
-  const o = res.data?.payload;
-  if (!o) return null;
+  const o = res.data;
+  if (!o || o.status === 'FAILURE') return null;
 
-  const raw = (o.orderStatus ?? '').toLowerCase();
+  const raw = (o.order_status ?? '').toLowerCase();
   const status = raw.includes('reject') ? 'rejected'
     : raw.includes('complete') || raw.includes('traded') || raw === 'executed' ? 'complete'
     : raw.includes('cancel') ? 'cancelled'
@@ -166,9 +200,9 @@ async function getOrderStatus(orderId, userId, creds) {
 
   return {
     status,
-    filledQty:       o.filledQuantity    ?? 0,
-    avgPrice:        o.tradedPrice       ?? 0,
-    rejectionReason: o.rejectionReason   ?? null,
+    filledQty:       o.filled_quantity    ?? 0,
+    avgPrice:        o.average_fill_price ?? 0,
+    rejectionReason: o.remark             ?? null,
   };
 }
 
