@@ -19,6 +19,7 @@ const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 const FYERS_BASE  = 'https://api-t1.fyers.in';
 const LOGIN_URL   = 'https://api-t1.fyers.in/api/v3/generate-authcode';
+const TOKEN_URL   = 'https://api-t1.fyers.in/api/v3/validate-authcode';
 const IST_OFFSET  = 5.5 * 60 * 60 * 1000;
 
 // ── Session cache ─────────────────────────────────────────────────────────────
@@ -66,7 +67,7 @@ async function exchangeToken({ appId, appSecret, authCode }, localAddress = null
   };
 
   const res = await withIpFallback(null, localAddress, (addr) =>
-    axios.post(`${FYERS_BASE}/api/v3/token`, body, {
+    axios.post(TOKEN_URL, body, {
       headers: {
         'Content-Type': 'application/json',
         'Accept':       'application/json',
