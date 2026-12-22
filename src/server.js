@@ -1147,6 +1147,7 @@ app.post('/broker/verify/alice_blue', async (req, res) => {
 });
 
 // ── POST /broker/verify/kotak_neo ─────────────────────────────────────────────
+// New Kotak Neo API: access_token + client_id (UCC) + mobile + pin (MPIN) + totp_secret
 app.post('/broker/verify/kotak_neo', async (req, res) => {
   try {
     const idToken = (req.headers.authorization || '').replace('Bearer ', '');
@@ -1157,10 +1158,21 @@ app.post('/broker/verify/kotak_neo', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('kotak_neo').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
-    if (!d.consumer_key || !d.mobile || !d.pin || !d.totp_secret) return res.status(400).json({ success: false, error: 'consumer_key, mobile, pin and totp_secret are required' });
+    if (!d.access_token || !d.client_id || !d.mobile || !d.pin || !d.totp_secret) {
+      return res.status(400).json({ success: false, error: 'Kotak Neo credentials are outdated. Please reconfigure your Kotak Neo account in the app — the API has changed and requires an Access Token and Client Code instead of Consumer Key/Secret.' });
+    }
     const kn = require('./broker/kotakneo');
-    try { await kn.loginWithCreds({ consumerKey: d.consumer_key, consumerSecret: d.consumer_secret, mobile: d.mobile, pin: d.pin, totpSecret: d.totp_secret }); }
-    catch (e) { return res.json({ success: false, error: e.message }); }
+    try {
+      await kn.loginWithCreds({
+        accessToken: d.access_token,
+        ucc:         d.client_id,
+        mobile:      d.mobile,
+        mpin:        d.pin,
+        totpSecret:  d.totp_secret,
+      });
+    } catch (e) {
+      return res.json({ success: false, error: e.message });
+    }
     await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
     console.log(`[BrokerVerify] ✅ Kotak Neo verified for ${uid}`);
     res.json({ success: true });
@@ -1215,6 +1227,12 @@ app.post('/broker/verify/shoonya', async (req, res) => {
 // GET /oauth/login/zerodha?uid={uid}  — returns { loginUrl }
 // GET /oauth/login/fyers?uid={uid}    — returns { loginUrl }
 // The Flutter app opens loginUrl in a WebView.
+//
+// redirect_uri is hardcoded to http://localhost/oauth/callback/{broker} inside
+// each broker's buildLoginUrl().  The WebView intercepts that navigation before
+// any real network request is made, extracts the token from the URL, and POSTs
+// it to /oauth/exchange/{broker}.  This URL must be registered exactly as-is in
+// the broker's developer portal.  Do NOT change it to the server's public IP.
 
 app.get('/oauth/login/zerodha', async (req, res) => {
   try {
@@ -1225,8 +1243,7 @@ app.get('/oauth/login/zerodha', async (req, res) => {
     const { api_key } = snap.data();
     if (!api_key) return res.status(400).json({ success: false, error: 'api_key not found — save credentials first' });
     const zerodha = require('./broker/zerodha');
-    const redirectUri = `${config.server.publicUrl}/oauth/callback/zerodha`;
-    const loginUrl = zerodha.buildLoginUrl({ apiKey: api_key, uid, redirectUri });
+    const loginUrl = zerodha.buildLoginUrl({ apiKey: api_key, uid });
     res.json({ success: true, loginUrl });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1242,8 +1259,7 @@ app.get('/oauth/login/fyers', async (req, res) => {
     const { app_id } = snap.data();
     if (!app_id) return res.status(400).json({ success: false, error: 'app_id not found — save credentials first' });
     const fyers = require('./broker/fyers');
-    const redirectUri = `${config.server.publicUrl}/oauth/callback/fyers`;
-    const loginUrl = fyers.buildLoginUrl({ appId: app_id, redirectUri, uid });
+    const loginUrl = fyers.buildLoginUrl({ appId: app_id, uid });
     res.json({ success: true, loginUrl });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

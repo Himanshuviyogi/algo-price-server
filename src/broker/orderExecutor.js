@@ -122,7 +122,7 @@ async function _getActiveBroker(userId) {
     if (b.brokerId === 'upstox')     return !!(b.data.api_key && b.data.pin && b.data.totp_secret);
     if (b.brokerId === 'dhan')       return !!(b.data.client_id && b.data.access_token);
     if (b.brokerId === 'alice_blue') return !!(b.data.user_session);
-    if (b.brokerId === 'kotak_neo')  return !!(b.data.consumer_key && b.data.mobile && b.data.pin && b.data.totp_secret);
+    if (b.brokerId === 'kotak_neo')  return !!(b.data.access_token && b.data.client_id && b.data.mobile && b.data.pin && b.data.totp_secret);
     if (b.brokerId === 'mstock')     return !!(b.data.client_id && b.data.api_key);
     if (b.brokerId === 'shoonya')    return !!(b.data.client_id && b.data.pin && b.data.totp_secret && b.data.vendor_code && b.data.api_secret);
     if (b.brokerId === 'zerodha')    return !!(b.data.api_key && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());
@@ -671,7 +671,7 @@ async function placeOrder({
     const _thirdPartyBrokers = {
       dhan:       { adapter: dhan,       buildCreds: (d) => ({ clientId: d.client_id, accessToken: d.access_token }) },
       alice_blue: { adapter: aliceblue,  buildCreds: (d) => ({ userSession: d.user_session, clientId: d.client_id ?? d.user_id ?? '' }) },
-      kotak_neo:  { adapter: kotakneo,   buildCreds: (d) => ({ consumerKey: d.consumer_key, consumerSecret: d.consumer_secret, mobile: d.mobile, pin: d.pin, totpSecret: d.totp_secret }) },
+      kotak_neo:  { adapter: kotakneo,   buildCreds: (d) => ({ accessToken: d.access_token, ucc: d.client_id, mobile: d.mobile, mpin: d.pin, totpSecret: d.totp_secret }) },
       mstock:     { adapter: mstock,     buildCreds: (d) => ({ clientId: d.client_id, apiKey: d.api_key }) },
       shoonya:    { adapter: shoonya,    buildCreds: (d) => ({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }) },
       zerodha:    { adapter: zerodha,    buildCreds: (d) => ({ apiKey: d.api_key, apiSecret: d.api_secret, accessToken: d.access_token, tokenExpiresAt: d.token_expires_at }) },
