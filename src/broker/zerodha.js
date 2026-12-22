@@ -89,6 +89,10 @@ async function exchangeToken({ apiKey, apiSecret, requestToken }, localAddress =
 /**
  * Build the Zerodha OAuth login URL the user opens in WebView.
  * state encodes the Firebase UID so the callback knows which user to update.
+ *
+ * redirect_uri is always http://localhost/oauth/callback/zerodha — the WebView
+ * intercepts this navigation before any real network request is made.
+ * This exact URL must be registered in the Kite Connect developer portal.
  */
 function buildLoginUrl({ apiKey, uid }) {
   const params = new URLSearchParams({

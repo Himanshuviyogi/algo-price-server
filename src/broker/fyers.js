@@ -90,6 +90,10 @@ async function exchangeToken({ appId, appSecret, authCode }, localAddress = null
 /**
  * Build the Fyers OAuth login URL the user opens in WebView.
  * state encodes the Firebase UID so the callback knows which user to update.
+ *
+ * redirect_uri is always http://localhost/oauth/callback/fyers — the WebView
+ * intercepts this navigation before any real network request is made.
+ * This exact URL must be registered in the Fyers developer portal.
  */
 function buildLoginUrl({ appId, uid }) {
   const params = new URLSearchParams({
