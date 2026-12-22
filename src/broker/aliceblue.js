@@ -17,6 +17,7 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
+const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 const AB_BASE_NEW = 'https://a3.aliceblueonline.com/open-api/od/v1';
 const ANT_LOGIN   = 'https://ant.aliceblueonline.com';
@@ -97,7 +98,7 @@ function _tokenExpiresAt() {
 async function getSessionForUser(userId, creds) {
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt) {
-    return { userSession: cached.userSession, clientId: cached.clientId };
+    return { userSession: cached.userSession, clientId: cached.clientId, localAddress: cached.localAddress };
   }
 
   // No cached session — use the userSession stored in Firestore (passed as creds)
@@ -105,13 +106,18 @@ async function getSessionForUser(userId, creds) {
     throw new Error('Alice Blue session expired — please reconnect your broker in the app');
   }
 
+  const localAddress = await getOutboundIp(userId);
+
   _sessionCache.set(userId, {
-    userSession: creds.userSession,
-    clientId:    creds.clientId ?? '',
-    expiresAt:   Date.now() + SESSION_TTL_MS,
+    userSession:  creds.userSession,
+    clientId:     creds.clientId ?? '',
+    localAddress: localAddress,
+    expiresAt:    Date.now() + SESSION_TTL_MS,
   });
 
-  return { userSession: creds.userSession, clientId: creds.clientId ?? '' };
+  console.log(`[AliceBlue] ✅ Session loaded for user ${userId} — client ${creds.clientId}` +
+    (localAddress ? ` outboundIp=${localAddress}` : ''));
+  return { userSession: creds.userSession, clientId: creds.clientId ?? '', localAddress };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -148,18 +154,21 @@ async function placeOrderForUser({
     orderTag:        'stockara',
   }];
 
-  const res = await axios.post(
-    `https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api/placeOrder/executePlaceOrder`,
-    orderBody,
-    {
-      headers: {
-        'Authorization': `Bearer ${sess.userSession}`,
-        'Content-Type':  'application/json',
-        'Accept':        'application/json',
-      },
-      timeout: 15_000,
-      validateStatus: () => true,
-    }
+  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+    axios.post(
+      `https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api/placeOrder/executePlaceOrder`,
+      orderBody,
+      {
+        headers: {
+          'Authorization': `Bearer ${sess.userSession}`,
+          'Content-Type':  'application/json',
+          'Accept':        'application/json',
+        },
+        timeout: 15_000,
+        validateStatus: () => true,
+        ...(addr && { localAddress: addr }),
+      }
+    )
   );
 
   const d = Array.isArray(res.data) ? res.data[0] : res.data;
@@ -176,17 +185,20 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await axios.post(
-    `https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api/placeOrder/orderHistory`,
-    { nestOrderNumber: String(orderId) },
-    {
-      headers: {
-        'Authorization': `Bearer ${sess.userSession}`,
-        'Content-Type':  'application/json',
-      },
-      timeout: 10_000,
-      validateStatus: () => true,
-    }
+  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+    axios.post(
+      `https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api/placeOrder/orderHistory`,
+      { nestOrderNumber: String(orderId) },
+      {
+        headers: {
+          'Authorization': `Bearer ${sess.userSession}`,
+          'Content-Type':  'application/json',
+        },
+        timeout: 10_000,
+        validateStatus: () => true,
+        ...(addr && { localAddress: addr }),
+      }
+    )
   );
 
   const orders = Array.isArray(res.data) ? res.data : [];
