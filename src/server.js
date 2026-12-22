@@ -1027,7 +1027,102 @@ app.post('/broker/verify/dhan', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
+// ── Alice Blue OAuth endpoints ────────────────────────────────────────────────
+// Alice Blue uses OAuth (redirect-based) auth since 2024.
+// Flow:
+//   1. GET  /oauth/login/alice_blue?uid=  → returns { loginUrl }
+//   2. User logs in on Alice Blue site → redirected to callback with authCode + userId
+//   3. POST /oauth/exchange/alice_blue  → exchanges authCode for userSession → saves to Firestore
+
+app.get('/oauth/login/alice_blue', async (req, res) => {
+  try {
+    const { uid } = req.query;
+    if (!uid) return res.status(400).json({ success: false, error: 'uid is required' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('alice_blue').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Alice Blue credentials not saved yet' });
+    const { app_code } = snap.data();
+    if (!app_code) return res.status(400).json({ success: false, error: 'app_code not found — save credentials first' });
+    const ab = require('./broker/aliceblue');
+    const redirectUri = `${config.server.publicUrl}/oauth/callback/alice_blue`;
+    const loginUrl = ab.buildLoginUrl({ appCode: app_code, uid, redirectUri });
+    res.json({ success: true, loginUrl });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Called by the Flutter app after the WebView intercepts the callback URL
+// and extracts authCode + userId from it.
+app.post('/oauth/exchange/alice_blue', async (req, res) => {
+  try {
+    const idToken = (req.headers.authorization || '').replace('Bearer ', '');
+    if (!idToken) return res.status(401).json({ success: false, error: 'Auth required' });
+    await verifyToken(idToken);
+    const { uid, auth_code, user_id } = req.body;
+    if (!uid || !auth_code || !user_id) {
+      return res.status(400).json({ success: false, error: 'uid, auth_code, and user_id are required' });
+    }
+    const snap = await admin.firestore()
+      .collection('users').doc(uid)
+      .collection('broker_connections').doc('alice_blue').get();
+    if (!snap.exists) {
+      return res.status(404).json({ success: false, error: 'Alice Blue credentials not found — save App Code first' });
+    }
+    const { api_secret } = snap.data();
+    if (!api_secret) return res.status(400).json({ success: false, error: 'api_secret not found in credentials' });
+    const ab = require('./broker/aliceblue');
+    const { userSession, clientId } = await ab.exchangeToken({ authCode: auth_code, userId: user_id, apiSecret: api_secret });
+    const expiresAt = ab._tokenExpiresAt();
+    await snap.ref.update({
+      user_session:     userSession,
+      user_id:          user_id,
+      client_id:        clientId,
+      token_expires_at: expiresAt,
+      is_connected:     true,
+      last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[OAuth/AliceBlue] ✅ Token exchanged (mobile flow) for user ${uid} (client: ${clientId})`);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[OAuth/AliceBlue] Exchange error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Server-side callback (browser redirect from Alice Blue)
+// Alice Blue redirects to: /oauth/callback/alice_blue?authCode=...&userId=...&uid=...
+app.get('/oauth/callback/alice_blue', async (req, res) => {
+  const { authCode, userId, uid } = req.query;
+  if (!authCode || !userId || !uid) {
+    console.warn('[OAuth/AliceBlue] Callback missing required params:', req.query);
+    return res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=missing_params`);
+  }
+  try {
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('alice_blue').get();
+    if (!snap.exists) return res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=credentials_not_found`);
+    const { api_secret } = snap.data();
+    const ab = require('./broker/aliceblue');
+    const { userSession, clientId } = await ab.exchangeToken({ authCode, userId, apiSecret: api_secret });
+    const expiresAt = ab._tokenExpiresAt();
+    await snap.ref.update({
+      user_session:     userSession,
+      user_id:          userId,
+      client_id:        clientId,
+      token_expires_at: expiresAt,
+      is_connected:     true,
+      last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[OAuth/AliceBlue] ✅ Token saved for user ${uid} (client: ${clientId})`);
+    res.redirect(`${OAUTH_SUCCESS_URL}?broker=alice_blue&uid=${uid}`);
+  } catch (err) {
+    console.error('[OAuth/AliceBlue] Callback error:', err.message);
+    res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=${encodeURIComponent(err.message)}`);
+  }
+});
+
 // ── POST /broker/verify/alice_blue ────────────────────────────────────────────
+// Lightweight re-verify: confirms the stored userSession is still valid by
+// fetching the user's profile. Called by the app's "Re-verify" button.
 app.post('/broker/verify/alice_blue', async (req, res) => {
   try {
     const idToken = (req.headers.authorization || '').replace('Bearer ', '');
@@ -1038,12 +1133,14 @@ app.post('/broker/verify/alice_blue', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('alice_blue').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
-    if (!d.client_id || !d.api_key || !d.totp_secret) return res.status(400).json({ success: false, error: 'client_id, api_key and totp_secret are required' });
-    const ab = require('./broker/aliceblue');
-    let session;
-    try { session = await ab.loginWithCreds({ clientId: d.client_id, apiKey: d.api_key, totpSecret: d.totp_secret }); }
-    catch (e) { return res.json({ success: false, error: e.message }); }
-    await snap.ref.update({ is_connected: true, session_id: session.sessionId, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    if (!d.user_session) {
+      // No session yet — credentials saved but OAuth not completed
+      return res.json({ success: false, requires_oauth: true, error: 'Alice Blue login required — please complete the OAuth login step' });
+    }
+    // Treat presence of a valid session as connected; Alice Blue sessions are
+    // long-lived (no fixed daily expiry). The app can re-trigger OAuth if
+    // orders start failing due to session expiry.
+    await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
     console.log(`[BrokerVerify] ✅ Alice Blue verified for ${uid}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }

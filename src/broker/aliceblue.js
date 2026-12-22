@@ -1,26 +1,29 @@
 /**
  * aliceblue.js — Alice Blue broker adapter
  * ──────────────────────────────────────────
- * Auth: User ID + API key + TOTP secret
- * Login: SHA-256 based session ID from ANT platform
- * Firestore fields: client_id, api_key, totp_secret
+ * Auth: OAuth / redirect-based session (new a3 API)
+ *
+ * Login flow (new API, as of 2024):
+ *   1. Redirect user to: https://ant.aliceblueonline.com/?appcode=<APP_CODE>
+ *   2. User logs in; Alice Blue redirects to your registered redirect URL with:
+ *        ?authCode=<auth_code>&userId=<user_id>
+ *   3. Build checkSum = SHA-256(userId + authCode + apiSecret)
+ *   4. POST https://a3.aliceblueonline.com/open-api/od/v1/vendor/getUserDetails
+ *        { checkSum }
+ *   5. Response: { stat: "Ok", clientId, userSession }
+ *
+ * Firestore fields: app_code, api_secret, user_session, user_id, client_id
  */
 
-const axios    = require('axios');
-const crypto   = require('crypto');
-const speakeasy = require('speakeasy');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const axios  = require('axios');
+const crypto = require('crypto');
 
-const AB_BASE = 'https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api';
+const AB_BASE_NEW = 'https://a3.aliceblueonline.com/open-api/od/v1';
+const ANT_LOGIN   = 'https://ant.aliceblueonline.com';
 
 // ── Session cache ─────────────────────────────────────────────────────────────
 const _sessionCache = new Map();
 const SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
-
-const _credsFingerprint = (c) =>
-  crypto.createHash('sha256')
-    .update(`${c.clientId}|${c.apiKey}|${c.totpSecret}`)
-    .digest('hex').slice(0, 16);
 
 function invalidateSession(userId) {
   _sessionCache.delete(userId);
@@ -30,56 +33,85 @@ function _sha256(str) {
   return crypto.createHash('sha256').update(str).digest('hex');
 }
 
-// ── loginWithCreds ────────────────────────────────────────────────────────────
-async function loginWithCreds({ clientId, apiKey, totpSecret }, localAddress = null) {
-  if (!clientId || !apiKey || !totpSecret) {
-    throw new Error('Alice Blue credentials incomplete — client_id, api_key, and totp_secret are required');
+// ── buildLoginUrl ─────────────────────────────────────────────────────────────
+// Returns the URL the user must be directed to for OAuth login.
+// appCode  — the App Code from Alice Blue developer portal
+// uid      — your platform's user ID (passed back via state param)
+// redirectUri — your registered redirect URL
+function buildLoginUrl({ appCode, uid, redirectUri }) {
+  if (!appCode) throw new Error('appCode is required to build Alice Blue login URL');
+  // Alice Blue uses ?appcode= and their OAuth server carries the state through
+  // the userId param in the callback. We embed uid in the redirect URI as a
+  // query param so the callback handler can retrieve it.
+  const redirect = new URL(redirectUri);
+  redirect.searchParams.set('uid', uid);
+  return `${ANT_LOGIN}/?appcode=${encodeURIComponent(appCode)}&redirect_uri=${encodeURIComponent(redirect.toString())}`;
+}
+
+// ── exchangeToken ─────────────────────────────────────────────────────────────
+// Exchanges the authCode + userId from the OAuth callback for a userSession.
+// authCode   — from ?authCode= in the callback URL
+// userId     — from ?userId= in the callback URL (Alice Blue's client ID)
+// apiSecret  — the app's API secret from the developer portal
+async function exchangeToken({ authCode, userId, apiSecret }) {
+  if (!authCode || !userId || !apiSecret) {
+    throw new Error('authCode, userId, and apiSecret are all required');
   }
 
-  const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
-  const userData = _sha256(clientId + apiKey + totp);
+  const checkSum = _sha256(userId + authCode + apiSecret);
+  console.log(`[AliceBlue] exchangeToken — userId=${userId}, checkSum=${checkSum.slice(0, 8)}...`);
 
-  const res = await axios.post(`${AB_BASE}/customer/getUserSID`, { userId: clientId, userData }, {
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    timeout: 15_000,
-    validateStatus: () => true,
-    ...(localAddress && { localAddress }),
-  });
+  const res = await axios.post(
+    `${AB_BASE_NEW}/vendor/getUserDetails`,
+    { checkSum },
+    {
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      timeout: 15_000,
+      validateStatus: () => true,
+    }
+  );
 
   const d = res.data;
-  if (res.status >= 400 || d?.stat !== 'Ok' || !d?.sessionID) {
-    const msg = d?.emsg ?? d?.message ?? `Login failed (HTTP ${res.status})`;
-    throw new Error(`Alice Blue login failed: ${msg}`);
+  console.log('[AliceBlue] getUserDetails response:', JSON.stringify(d));
+
+  if (res.status >= 400 || d?.stat !== 'Ok' || !d?.userSession) {
+    const msg = d?.emsg ?? d?.message
+      ?? (d?.stat ? `stat=${d.stat}` : null)
+      ?? JSON.stringify(d).slice(0, 300);
+    throw new Error(`Alice Blue token exchange failed: ${msg}`);
   }
 
-  return { sessionId: d.sessionID, clientId };
+  return { userSession: d.userSession, clientId: d.clientId ?? userId };
+}
+
+// ── _tokenExpiresAt ───────────────────────────────────────────────────────────
+// Alice Blue sessions are valid until the user logs out of their trading
+// account — there's no documented fixed expiry. We cache for 24 hours.
+function _tokenExpiresAt() {
+  return new Date(Date.now() + 24 * 60 * 60 * 1000);
 }
 
 // ── getSessionForUser ─────────────────────────────────────────────────────────
+// Returns a cached session if still valid, else throws — caller must re-run
+// the OAuth flow to get a fresh token.
 async function getSessionForUser(userId, creds) {
-  const fp = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
-  if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { sessionId: cached.sessionId, clientId: cached.clientId, localAddress: cached.localAddress };
+  if (cached && Date.now() < cached.expiresAt) {
+    return { userSession: cached.userSession, clientId: cached.clientId };
   }
 
-  const localAddress = await getOutboundIp(userId);
-  const session = await withIpFallback(userId, localAddress, (addr) =>
-    loginWithCreds(creds, addr)
-  );
-  const effectiveAddr = await getOutboundIp(userId);
+  // No cached session — use the userSession stored in Firestore (passed as creds)
+  if (!creds?.userSession) {
+    throw new Error('Alice Blue session expired — please reconnect your broker in the app');
+  }
 
   _sessionCache.set(userId, {
-    sessionId:    session.sessionId,
-    clientId:     session.clientId,
-    credsHash:    fp,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    userSession: creds.userSession,
+    clientId:    creds.clientId ?? '',
+    expiresAt:   Date.now() + SESSION_TTL_MS,
   });
 
-  console.log(`[AliceBlue] ✅ Session created for user ${userId} — client ${creds.clientId}` +
-    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : ''));
-  return { sessionId: session.sessionId, clientId: session.clientId, localAddress: effectiveAddr };
+  return { userSession: creds.userSession, clientId: creds.clientId ?? '' };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -116,17 +148,18 @@ async function placeOrderForUser({
     orderTag:        'stockara',
   }];
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
-    axios.post(`${AB_BASE}/placeOrder/executePlaceOrder`, orderBody, {
+  const res = await axios.post(
+    `https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api/placeOrder/executePlaceOrder`,
+    orderBody,
+    {
       headers: {
-        'Authorization': `Bearer ${sess.sessionId}`,
+        'Authorization': `Bearer ${sess.userSession}`,
         'Content-Type':  'application/json',
         'Accept':        'application/json',
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
-    })
+    }
   );
 
   const d = Array.isArray(res.data) ? res.data[0] : res.data;
@@ -142,30 +175,42 @@ async function placeOrderForUser({
 // ── getOrderStatus ────────────────────────────────────────────────────────────
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
-    axios.post(`${AB_BASE}/placeOrder/orderHistory`,
-      { nestOrderNumber: String(orderId) },
-      {
-        headers: {
-          'Authorization': `Bearer ${sess.sessionId}`,
-          'Content-Type':  'application/json',
-        },
-        timeout: 10_000,
-        validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
-      }
-    )
+
+  const res = await axios.post(
+    `https://ant.aliceblueonline.com/rest/AliceBlueAPIService/api/placeOrder/orderHistory`,
+    { nestOrderNumber: String(orderId) },
+    {
+      headers: {
+        'Authorization': `Bearer ${sess.userSession}`,
+        'Content-Type':  'application/json',
+      },
+      timeout: 10_000,
+      validateStatus: () => true,
+    }
   );
 
   const orders = Array.isArray(res.data) ? res.data : [];
-  const o = orders[orders.length - 1]; // last entry = most recent state
+  const o = orders[orders.length - 1];
   if (!o) return null;
   const raw = (o.Status ?? '').toLowerCase();
-  const status = raw.includes('reject') ? 'rejected'
+  const status = raw.includes('reject')   ? 'rejected'
     : raw.includes('complete') || raw.includes('traded') ? 'complete'
-    : raw.includes('cancel') ? 'cancelled'
+    : raw.includes('cancel')   ? 'cancelled'
     : 'open';
-  return { status, filledQty: Number(o.Fillshares ?? 0), avgPrice: Number(o.Avgprc ?? 0), rejectionReason: o.RejReason ?? null };
+  return {
+    status,
+    filledQty:        Number(o.Fillshares ?? 0),
+    avgPrice:         Number(o.Avgprc ?? 0),
+    rejectionReason:  o.RejReason ?? null,
+  };
 }
 
-module.exports = { loginWithCreds, getSessionForUser, invalidateSession, placeOrderForUser, getOrderStatus };
+module.exports = {
+  buildLoginUrl,
+  exchangeToken,
+  _tokenExpiresAt,
+  getSessionForUser,
+  invalidateSession,
+  placeOrderForUser,
+  getOrderStatus,
+};
