@@ -89,7 +89,7 @@ async function _getActiveBroker(userId) {
     `[OrderExecutor] _getActiveBroker ${userId}: ` +
     `preferredId=${preferredId ?? 'none'} ` +
     `docs=[${docs.map((b) => `${b.brokerId}(connected=${b.data.is_connected},` +
-      `hasPin=${!!b.data.pin},hasTotp=${!!b.data.totp_secret},hasApiKey=${!!b.data.api_key})`).join(', ')}]`
+      `hasPin=${!!b.data.pin},hasTotp=${!!b.data.totp_secret},hasApiKey=${!!b.data.api_key},hasSession=${!!b.data.user_session})`).join(', ')}]`
   );
 
   // If the user explicitly selected a broker, honour it regardless of
@@ -121,7 +121,7 @@ async function _getActiveBroker(userId) {
   const docWithCreds = docs.find((b) => {
     if (b.brokerId === 'upstox')     return !!(b.data.api_key && b.data.pin && b.data.totp_secret);
     if (b.brokerId === 'dhan')       return !!(b.data.client_id && b.data.access_token);
-    if (b.brokerId === 'alice_blue') return !!(b.data.client_id && b.data.api_key && b.data.totp_secret);
+    if (b.brokerId === 'alice_blue') return !!(b.data.user_session);
     if (b.brokerId === 'kotak_neo')  return !!(b.data.consumer_key && b.data.mobile && b.data.pin && b.data.totp_secret);
     if (b.brokerId === 'mstock')     return !!(b.data.client_id && b.data.api_key);
     if (b.brokerId === 'shoonya')    return !!(b.data.client_id && b.data.pin && b.data.totp_secret && b.data.vendor_code && b.data.api_secret);
@@ -670,7 +670,7 @@ async function placeOrder({
     // Returns { orderId }. We store it in angel_order_id for consistency.
     const _thirdPartyBrokers = {
       dhan:       { adapter: dhan,       buildCreds: (d) => ({ clientId: d.client_id, accessToken: d.access_token }) },
-      alice_blue: { adapter: aliceblue,  buildCreds: (d) => ({ clientId: d.client_id, apiKey: d.api_key, totpSecret: d.totp_secret }) },
+      alice_blue: { adapter: aliceblue,  buildCreds: (d) => ({ userSession: d.user_session, clientId: d.client_id ?? d.user_id ?? '' }) },
       kotak_neo:  { adapter: kotakneo,   buildCreds: (d) => ({ consumerKey: d.consumer_key, consumerSecret: d.consumer_secret, mobile: d.mobile, pin: d.pin, totpSecret: d.totp_secret }) },
       mstock:     { adapter: mstock,     buildCreds: (d) => ({ clientId: d.client_id, apiKey: d.api_key }) },
       shoonya:    { adapter: shoonya,    buildCreds: (d) => ({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }) },
