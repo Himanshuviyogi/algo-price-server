@@ -1,13 +1,13 @@
 /**
- * kotakneo.js — Kotak Neo broker adapter (new 2025 Trade API)
- * ─────────────────────────────────────────────────────────────
+ * kotakneo.js - Kotak Neo broker adapter (new 2025 Trade API)
+ *
  * Auth flow (2-step):
- *   Step 1 — POST mis.kotaksecurities.com/login/1.0/tradeApiLogin
+ *   Step 1 - POST mis.kotaksecurities.com/login/1.0/tradeApiLogin
  *             Body: { mobileNumber, ucc, totp }
  *             Headers: Authorization: <access_token>, neo-fin-key: neotradeapi
  *             Returns: viewToken (token), viewSid (sid)
  *
- *   Step 2 — POST mis.kotaksecurities.com/login/1.0/tradeApiValidate
+ *   Step 2 - POST mis.kotaksecurities.com/login/1.0/tradeApiValidate
  *             Body: { mpin }
  *             Headers: Authorization: <access_token>, Auth: <viewToken>, sid: <viewSid>
  *             Returns: tradeToken (token), tradeSid (sid), baseUrl (dynamic per session)
@@ -16,6 +16,12 @@
  * Orders use application/x-www-form-urlencoded with jData=<JSON string>.
  *
  * Firestore fields: access_token, client_id (UCC), mobile, pin (MPIN), totp_secret
+ *
+ * Symbol format (ts field):
+ *   NSE equity  -> SYMBOL-EQ   e.g. SBIN-EQ, RELIANCE-EQ
+ *   BSE equity  -> SYMBOL      e.g. SBIN  (no suffix for BSE)
+ *   NSE F&O     -> as-is       e.g. NIFTY24DECFUT, SBIN24DEC500CE
+ *   MCX         -> as-is       e.g. CRUDEOIL24DECFUT
  */
 
 const axios     = require('axios');
@@ -27,8 +33,8 @@ const { getOutboundIp, withIpFallback } = require('./ipRouter');
 const KN_LOGIN_BASE = 'https://mis.kotaksecurities.com';
 const NEO_FIN_KEY   = 'neotradeapi';
 
-// ── Session cache ─────────────────────────────────────────────────────────────
-const _sessionCache = new Map();
+// Session cache
+const _sessionCache  = new Map();
 const SESSION_TTL_MS = 90 * 60 * 1000; // 90 minutes
 
 const _credsFingerprint = (c) =>
@@ -41,13 +47,6 @@ function invalidateSession(userId) {
 }
 
 // ── loginWithCreds ────────────────────────────────────────────────────────────
-/**
- * Performs the full 2-step Kotak Neo login.
- *
- * @param {{ accessToken, ucc, mobile, mpin, totpSecret }} creds
- * @param {string|null} localAddress
- * @returns {{ tradeToken, tradeSid, baseUrl, accessToken }}
- */
 async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, localAddress = null) {
   if (!accessToken || !ucc || !mobile || !mpin || !totpSecret) {
     throw new Error(
@@ -62,94 +61,56 @@ async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, lo
 
   const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
 
-  const axiosOpts = (addr) => addr ? { localAddress: addr } : {};
+  const ipOpt = (addr) => (addr ? { localAddress: addr } : {});
 
-  // ── Step 1: TOTP login — returns viewToken + viewSid ──────────────────────
-  const step1 = await (localAddress
-    ? withIpFallback(null, localAddress, (addr) =>
-        axios.post(
-          `${KN_LOGIN_BASE}/login/1.0/tradeApiLogin`,
-          { mobileNumber: normMobile, ucc, totp },
-          {
-            headers: {
-              'Authorization': accessToken,
-              'neo-fin-key':   NEO_FIN_KEY,
-              'Content-Type':  'application/json',
-              'Accept':        'application/json',
-            },
-            timeout: 15_000,
-            validateStatus: () => true,
-            ...axiosOpts(addr),
-          }
-        )
-      )
-    : axios.post(
-        `${KN_LOGIN_BASE}/login/1.0/tradeApiLogin`,
-        { mobileNumber: normMobile, ucc, totp },
-        {
-          headers: {
-            'Authorization': accessToken,
-            'neo-fin-key':   NEO_FIN_KEY,
-            'Content-Type':  'application/json',
-            'Accept':        'application/json',
-          },
-          timeout: 15_000,
-          validateStatus: () => true,
-        }
-      )
+  // Step 1: TOTP login -> viewToken + viewSid
+  const step1Res = await axios.post(
+    `${KN_LOGIN_BASE}/login/1.0/tradeApiLogin`,
+    { mobileNumber: normMobile, ucc, totp },
+    {
+      headers: {
+        'Authorization': accessToken,
+        'neo-fin-key':   NEO_FIN_KEY,
+        'Content-Type':  'application/json',
+        'Accept':        'application/json',
+      },
+      timeout: 15_000,
+      validateStatus: () => true,
+      ...ipOpt(localAddress),
+    }
   );
 
-  const s1 = step1.data?.data ?? step1.data;
-  if (step1.status >= 400 || !s1?.token) {
-    const msg = step1.data?.message ?? step1.data?.error ?? `Step 1 failed (HTTP ${step1.status})`;
+  const s1 = step1Res.data?.data ?? step1Res.data;
+  if (step1Res.status >= 400 || !s1?.token) {
+    const msg = step1Res.data?.message ?? step1Res.data?.error ?? `Step 1 failed (HTTP ${step1Res.status})`;
     throw new Error(`Kotak Neo login step 1 failed: ${msg}`);
   }
 
   const viewToken = s1.token;
   const viewSid   = s1.sid;
 
-  // ── Step 2: MPIN validate — returns tradeToken + tradeSid + baseUrl ───────
-  const step2 = await (localAddress
-    ? withIpFallback(null, localAddress, (addr) =>
-        axios.post(
-          `${KN_LOGIN_BASE}/login/1.0/tradeApiValidate`,
-          { mpin },
-          {
-            headers: {
-              'Authorization': accessToken,
-              'neo-fin-key':   NEO_FIN_KEY,
-              'Auth':          viewToken,
-              'sid':           viewSid,
-              'Content-Type':  'application/json',
-              'Accept':        'application/json',
-            },
-            timeout: 15_000,
-            validateStatus: () => true,
-            ...axiosOpts(addr),
-          }
-        )
-      )
-    : axios.post(
-        `${KN_LOGIN_BASE}/login/1.0/tradeApiValidate`,
-        { mpin },
-        {
-          headers: {
-            'Authorization': accessToken,
-            'neo-fin-key':   NEO_FIN_KEY,
-            'Auth':          viewToken,
-            'sid':           viewSid,
-            'Content-Type':  'application/json',
-            'Accept':        'application/json',
-          },
-          timeout: 15_000,
-          validateStatus: () => true,
-        }
-      )
+  // Step 2: MPIN validate -> tradeToken + tradeSid + baseUrl
+  const step2Res = await axios.post(
+    `${KN_LOGIN_BASE}/login/1.0/tradeApiValidate`,
+    { mpin },
+    {
+      headers: {
+        'Authorization': accessToken,
+        'neo-fin-key':   NEO_FIN_KEY,
+        'Auth':          viewToken,
+        'sid':           viewSid,
+        'Content-Type':  'application/json',
+        'Accept':        'application/json',
+      },
+      timeout: 15_000,
+      validateStatus: () => true,
+      ...ipOpt(localAddress),
+    }
   );
 
-  const s2 = step2.data?.data ?? step2.data;
-  if (step2.status >= 400 || !s2?.token) {
-    const msg = step2.data?.message ?? step2.data?.error ?? `Step 2 failed (HTTP ${step2.status})`;
+  const s2 = step2Res.data?.data ?? step2Res.data;
+  if (step2Res.status >= 400 || !s2?.token) {
+    const msg = step2Res.data?.message ?? step2Res.data?.error ?? `Step 2 failed (HTTP ${step2Res.status})`;
     throw new Error(`Kotak Neo MPIN validation failed: ${msg}`);
   }
 
@@ -160,15 +121,16 @@ async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, lo
   return {
     tradeToken:  s2.token,
     tradeSid:    s2.sid,
-    baseUrl:     s2.baseUrl.replace(/\/$/, ''), // strip trailing slash
-    accessToken,                                // kept for re-login
+    baseUrl:     s2.baseUrl.replace(/\/$/, ''),
+    accessToken,
   };
 }
 
 // ── getSessionForUser ─────────────────────────────────────────────────────────
 async function getSessionForUser(userId, creds) {
-  const fp = _credsFingerprint(creds);
+  const fp     = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
+
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
     return {
       tradeToken:   cached.tradeToken,
@@ -180,7 +142,7 @@ async function getSessionForUser(userId, creds) {
   }
 
   const localAddress = await getOutboundIp(userId);
-  const session = await withIpFallback(userId, localAddress, (addr) =>
+  const session      = await withIpFallback(userId, localAddress, (addr) =>
     loginWithCreds(creds, addr)
   );
   const effectiveAddr = await getOutboundIp(userId);
@@ -196,7 +158,7 @@ async function getSessionForUser(userId, creds) {
   });
 
   console.log(
-    `[KotakNeo] ✅ Session created for user ${userId}` +
+    `[KotakNeo] Session created for user ${userId}` +
     (effectiveAddr ? ` outboundIp=${effectiveAddr}` : '') +
     ` baseUrl=${session.baseUrl}`
   );
@@ -204,7 +166,8 @@ async function getSessionForUser(userId, creds) {
   return { ...session, localAddress: effectiveAddr };
 }
 
-// ── _mapProduct ───────────────────────────────────────────────────────────────
+// ── Mappers ───────────────────────────────────────────────────────────────────
+
 function _mapProduct(p) {
   const m = { MIS: 'MIS', INTRADAY: 'MIS', CNC: 'CNC', NRML: 'NRML', DELIVERY: 'CNC', CARRYFORWARD: 'NRML' };
   return m[(p ?? 'MIS').toUpperCase()] ?? 'MIS';
@@ -215,35 +178,66 @@ function _mapOrderType(t) {
   return m[(t ?? 'LIMIT').toUpperCase()] ?? 'L';
 }
 
+// Maps exchange to Kotak Neo's es (exchange segment) code and
+// the correct symbol suffix for the ts (trading symbol) field.
+//
+// NSE equity  -> es=nse_cm,  ts=SYMBOL-EQ  (e.g. SBIN-EQ)
+// BSE equity  -> es=bse_cm,  ts=SYMBOL     (no suffix)
+// NSE F&O     -> es=nse_fo,  ts=as-is      (e.g. NIFTY24DECFUT)
+// BSE F&O     -> es=bse_fo,  ts=as-is
+// CDS         -> es=cde_fo,  ts=as-is
+// MCX         -> es=mcx_fo,  ts=as-is
+function _mapExchange(exchange) {
+  switch ((exchange ?? 'NSE').toUpperCase()) {
+    case 'NSE': return { es: 'nse_cm', suffix: '-EQ' };
+    case 'BSE': return { es: 'bse_cm', suffix: ''    };
+    case 'NFO': return { es: 'nse_fo', suffix: ''    };
+    case 'BFO': return { es: 'bse_fo', suffix: ''    };
+    case 'CDS': return { es: 'cde_fo', suffix: ''    };
+    case 'MCX': return { es: 'mcx_fo', suffix: ''    };
+    default:    return { es: 'nse_cm', suffix: '-EQ' };
+  }
+}
+
+// Appends the suffix if not already present. Handles both SBIN and SBIN-EQ input.
+function _buildTradingSymbol(symbol, suffix) {
+  const s = symbol.toUpperCase();
+  if (!suffix) return s;
+  return s.endsWith(suffix) ? s : `${s}${suffix}`;
+}
+
 // ── placeOrderForUser ─────────────────────────────────────────────────────────
 async function placeOrderForUser({
-  userId, creds, symbol, action, orderType, quantity,
+  userId, creds, symbol, exchange, action, orderType, quantity,
   price = 0, triggerPrice = 0, productType = 'MIS', validity = 'DAY',
 }) {
   const sess = await getSessionForUser(userId, creds);
 
+  const { es, suffix } = _mapExchange(exchange);
+  const ts = _buildTradingSymbol(symbol, suffix);
+
   const jData = JSON.stringify({
-    am:  'NO',
-    dq:  '0',
-    es:  'nse_cm',
-    mp:  '0',
-    pc:  _mapProduct(productType),
-    pf:  'N',
-    pr:  String(price ?? 0),
-    pt:  _mapOrderType(orderType),
-    qt:  String(quantity),
-    rt:  (validity ?? 'DAY').toUpperCase(),
-    tp:  String(triggerPrice ?? 0),
-    ts:  symbol.toUpperCase(),
-    tt:  action.toUpperCase() === 'BUY' ? 'B' : 'S',
+    am: 'NO',
+    dq: '0',
+    es,
+    mp: '0',
+    pc: _mapProduct(productType),
+    pf: 'N',
+    pr: String(price ?? 0),
+    pt: _mapOrderType(orderType),
+    qt: String(quantity),
+    rt: (validity ?? 'DAY').toUpperCase(),
+    tp: String(triggerPrice ?? 0),
+    ts,
+    tt: action.toUpperCase() === 'BUY' ? 'B' : 'S',
   });
 
   const headers = {
-    'Auth':          sess.tradeToken,
-    'Sid':           sess.tradeSid,
-    'neo-fin-key':   NEO_FIN_KEY,
-    'Content-Type':  'application/x-www-form-urlencoded',
-    'Accept':        'application/json',
+    'Auth':         sess.tradeToken,
+    'Sid':          sess.tradeSid,
+    'neo-fin-key':  NEO_FIN_KEY,
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Accept':       'application/json',
   };
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
@@ -265,10 +259,7 @@ async function placeOrderForUser({
     throw new Error(`Kotak Neo order rejected: ${msg}`);
   }
 
-  console.log(
-    `[KotakNeo] ✅ Order placed for user ${userId}: ` +
-    `${action} ${quantity}×${symbol} → orderId=${d.nOrdNo}`
-  );
+  console.log(`[KotakNeo] Order placed for user ${userId}: ${action} ${quantity}x${symbol} (${ts} on ${es}) -> orderId=${d.nOrdNo}`);
   return { orderId: String(d.nOrdNo) };
 }
 
@@ -276,16 +267,14 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const headers = {
-    'Auth':        sess.tradeToken,
-    'Sid':         sess.tradeSid,
-    'neo-fin-key': NEO_FIN_KEY,
-    'Accept':      'application/json',
-  };
-
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
     axios.get(`${sess.baseUrl}/quick/user/orders`, {
-      headers,
+      headers: {
+        'Auth':        sess.tradeToken,
+        'Sid':         sess.tradeSid,
+        'neo-fin-key': NEO_FIN_KEY,
+        'Accept':      'application/json',
+      },
       timeout: 10_000,
       validateStatus: () => true,
       ...(addr && { localAddress: addr }),
@@ -298,24 +287,18 @@ async function getOrderStatus(orderId, userId, creds) {
     : null;
   if (!o) return null;
 
-  const raw = (o.ordSt ?? '').toLowerCase();
-  const status = raw.includes('reject')                        ? 'rejected'
-    : raw.includes('complete') || raw.includes('traded')      ? 'complete'
-    : raw.includes('cancel')                                   ? 'cancelled'
+  const raw    = (o.ordSt ?? '').toLowerCase();
+  const status = raw.includes('reject')                     ? 'rejected'
+    : raw.includes('complete') || raw.includes('traded')   ? 'complete'
+    : raw.includes('cancel')                               ? 'cancelled'
     : 'open';
 
   return {
     status,
-    filledQty:        Number(o.fldQty ?? 0),
-    avgPrice:         Number(o.avgPrc ?? 0),
-    rejectionReason:  o.rejRsn ?? null,
+    filledQty:       Number(o.fldQty ?? 0),
+    avgPrice:        Number(o.avgPrc ?? 0),
+    rejectionReason: o.rejRsn ?? null,
   };
 }
 
-module.exports = {
-  loginWithCreds,
-  getSessionForUser,
-  invalidateSession,
-  placeOrderForUser,
-  getOrderStatus,
-};
+module.exports = { loginWithCreds, getSessionForUser, invalidateSession, placeOrderForUser, getOrderStatus };
