@@ -157,6 +157,55 @@ function _mapSide(action) {
   return action.toUpperCase() === 'BUY' ? 1 : -1;
 }
 
+// ── _parseRejectionMessage ────────────────────────────────────────────────────
+/**
+ * Fyers rejection messages are dense internal strings, e.g.:
+ *   "RED:RULE:{Check circuit limit including square off order}Current:INR 1.00
+ *    LowerCircuit:INR 977.60 UpperCircuit:INR 1,194.80:NSE.SBIN-EQ for C-FAL76720 [FYERS_RISK_CUG]"
+ *   "RMS:Rule: Check span+exposure for MIS product across exchange"
+ *   "Insufficient funds"
+ *
+ * This function extracts a clean, user-facing sentence from that string.
+ */
+function _parseRejectionMessage(raw) {
+  if (!raw || typeof raw !== 'string') return String(raw);
+
+  // Extract the rule description from {…} braces
+  const braceMatch = raw.match(/\{([^}]+)\}/);
+  if (braceMatch) {
+    const rule = braceMatch[1].trim();
+
+    // Circuit limit — extract symbol + bounds
+    if (/circuit/i.test(rule)) {
+      const symbol  = raw.match(/NSE\.(\w+)-EQ/)?.[1] ?? '';
+      const lower   = raw.match(/LowerCircuit:INR\s*([\d,]+\.?\d*)/)?.[1] ?? '';
+      const upper   = raw.match(/UpperCircuit:INR\s*([\d,]+\.?\d*)/)?.[1] ?? '';
+      if (symbol && lower && upper) {
+        return `${symbol} is at circuit limit (lower ₹${lower} / upper ₹${upper}). Trading is paused by the exchange.`;
+      }
+      return `Circuit limit breached — exchange has paused trading on this symbol.`;
+    }
+
+    // Margin / span / exposure
+    if (/span|exposure|margin/i.test(rule)) {
+      return `Insufficient margin. Add funds or reduce order size.`;
+    }
+
+    // Generic rule — return the rule text cleaned up
+    return rule.replace(/^(Check|Rule:)\s*/i, '').trim();
+  }
+
+  // RMS prefix rules without braces
+  if (/^RMS:Rule:\s*/i.test(raw)) {
+    const cleaned = raw.replace(/^RMS:Rule:\s*/i, '').replace(/\[.*?\]/g, '').trim();
+    if (/margin|funds/i.test(cleaned)) return 'Insufficient margin. Add funds or reduce order size.';
+    return cleaned;
+  }
+
+  // Already a plain message (e.g. "Insufficient funds")
+  return raw.replace(/\[.*?\]/g, '').replace(/\s{2,}/g, ' ').trim();
+}
+
 // ── placeOrderForUser ─────────────────────────────────────────────────────────
 async function placeOrderForUser({
   userId, creds, symbol, action, orderType, quantity,
@@ -199,12 +248,16 @@ async function placeOrderForUser({
       throw new Error('Fyers session expired — please log in again from the app');
     }
     // Fyers returns: { s, code, message } on errors.
-    // message is the human-readable reason.
-    const msg =
+    // message can be a raw internal string like:
+    //   "RED:RULE:{Check circuit limit...}Current:INR 1.00 LowerCircuit:INR 977.60..."
+    //   "Insufficient funds"
+    //   "RMS:Rule: Check circuit limit..."
+    // Parse it into a clean, human-readable message.
+    const rawMsg =
       d?.message ??
       d?.errmsg ??
       (d ? JSON.stringify(d).slice(0, 300) : `HTTP ${res.status}`);
-    throw new Error(`Fyers order rejected: ${msg}`);
+    throw new Error(`Fyers order rejected: ${_parseRejectionMessage(rawMsg)}`);
   }
 
   const orderId = String(d.id);
