@@ -1338,6 +1338,12 @@ app.post('/oauth/exchange/fyers', async (req, res) => {
     }
 
     const { app_id, app_secret } = snap.data();
+    // Log first/last 4 chars of secret so we can verify it matches the portal
+    // without exposing the full secret in logs.
+    const secretPreview = app_secret
+      ? `${app_secret.slice(0, 4)}…${app_secret.slice(-4)} (len=${app_secret.length})`
+      : 'MISSING';
+    console.log(`[OAuth/Fyers] exchange: app_id=${app_id} secret=${secretPreview}`);
     const fyers = require('./broker/fyers');
     const { accessToken } = await fyers.exchangeToken({
       appId: app_id, appSecret: app_secret, authCode: auth_code,
