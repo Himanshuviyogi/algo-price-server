@@ -133,8 +133,15 @@ async function getSessionForUser(userId, creds) {
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
 function _mapProduct(p) {
-  const m = { MIS: 'MIS', INTRADAY: 'MIS', CNC: 'CNC', DELIVERY: 'CNC', NRML: 'NRML', CARRYFORWARD: 'NRML' };
-  return m[(p ?? 'MIS').toUpperCase()] ?? 'MIS';
+  const m = {
+    MIS:          'INTRADAY',
+    INTRADAY:     'INTRADAY',
+    CNC:          'DELIVERY',
+    DELIVERY:     'DELIVERY',
+    NRML:         'CARRYFORWARD',
+    CARRYFORWARD: 'CARRYFORWARD',
+  };
+  return m[(p ?? 'MIS').toUpperCase()] ?? 'INTRADAY';
 }
 
 // ── placeOrderForUser ─────────────────────────────────────────────────────────
@@ -144,18 +151,21 @@ async function placeOrderForUser({
 }) {
   const sess = await getSessionForUser(userId, creds);
 
+  // TypeB uses camelCase/PascalCase field names matching the official SDK
   const body = {
-    tradingsymbol:      symbol.toUpperCase(),
-    exchange:           'NSE',
-    transaction_type:   action.toUpperCase(),
-    order_type:         orderType.toUpperCase(),
-    product:            _mapProduct(productType),
-    validity:           validity.toUpperCase(),
-    price:              String(price ?? 0),
-    trigger_price:      String(triggerPrice ?? 0),
-    quantity:           String(quantity),
-    disclosed_quantity: '0',
-    tag:                '',
+    variety:         'NORMAL',
+    tradingsymbol:   symbol.toUpperCase(),
+    symboltoken:     symbol.toUpperCase(),   // fallback — ideally the numeric token
+    exchange:        'NSE',
+    transactiontype: action.toUpperCase(),
+    ordertype:       orderType.toUpperCase(),
+    producttype:     _mapProduct(productType),
+    duration:        validity.toUpperCase(),
+    price:           String(price ?? 0),
+    triggerprice:    String(triggerPrice ?? 0),
+    quantity:        String(quantity),
+    squareoff:       '0',
+    stoploss:        '0',
   };
 
   const doPlace = (addr) => axios.post(
@@ -180,7 +190,7 @@ async function placeOrderForUser({
 
 function _extractOrderId(res, userId, action, quantity, symbol) {
   const d = res.data?.data ?? res.data;
-  const orderId = d?.order_id ?? d?.orderId ?? d?.orderid ?? null;
+  const orderId = d?.orderid ?? d?.order_id ?? d?.orderId ?? null;
   if (res.status >= 400 || !orderId) {
     throw new Error(`MStock order rejected: ${res.data?.message ?? JSON.stringify(res.data).slice(0, 200)}`);
   }
@@ -203,7 +213,7 @@ async function getOrderStatus(orderId, userId, creds) {
 
   const orders = res.data?.data ?? [];
   const o = Array.isArray(orders)
-    ? orders.find(x => String(x.order_id ?? x.orderId ?? x.orderid) === String(orderId))
+    ? orders.find(x => String(x.orderid ?? x.order_id ?? x.orderId) === String(orderId))
     : null;
   if (!o) return null;
 
@@ -215,9 +225,9 @@ async function getOrderStatus(orderId, userId, creds) {
 
   return {
     status,
-    filledQty:       Number(o.filled_quantity ?? o.filledshares ?? 0),
-    avgPrice:        Number(o.average_price   ?? o.averageprice  ?? 0),
-    rejectionReason: o.status_message ?? o.text ?? null,
+    filledQty:       Number(o.filledshares ?? o.filled_quantity ?? 0),
+    avgPrice:        Number(o.averageprice ?? o.average_price   ?? 0),
+    rejectionReason: o.text ?? o.status_message ?? null,
   };
 }
 
