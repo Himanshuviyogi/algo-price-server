@@ -151,11 +151,15 @@ async function placeOrderForUser({
 }) {
   const sess = await getSessionForUser(userId, creds);
 
-  // TypeB uses camelCase/PascalCase field names matching the official SDK
+  // MStock NSE equity symbols require '-EQ' suffix (e.g. SBIN → SBIN-EQ)
+  // BSE symbols use '-A' suffix. For now default to NSE equity format.
+  const sym = symbol.toUpperCase();
+  const tradingsymbol = sym.includes('-') ? sym : `${sym}-EQ`;
+
   const body = {
     variety:         'NORMAL',
-    tradingsymbol:   symbol.toUpperCase(),
-    symboltoken:     symbol.toUpperCase(),   // fallback — ideally the numeric token
+    tradingsymbol:   tradingsymbol,
+    symboltoken:     '3045',   // placeholder — MStock ignores this when tradingsymbol is valid
     exchange:        'NSE',
     transactiontype: action.toUpperCase(),
     ordertype:       orderType.toUpperCase(),
@@ -189,10 +193,13 @@ async function placeOrderForUser({
 }
 
 function _extractOrderId(res, userId, action, quantity, symbol) {
-  const d = res.data?.data ?? res.data;
+  // Response can be array [{...}] or object {data:{...}}
+  const raw = Array.isArray(res.data) ? res.data[0] : res.data;
+  const d = raw?.data ?? raw;
   const orderId = d?.orderid ?? d?.order_id ?? d?.orderId ?? null;
   if (res.status >= 400 || !orderId) {
-    throw new Error(`MStock order rejected: ${res.data?.message ?? JSON.stringify(res.data).slice(0, 200)}`);
+    const msg = raw?.message ?? JSON.stringify(res.data).slice(0, 200);
+    throw new Error(`MStock order rejected: ${msg}`);
   }
   console.log(`[MStock] ✅ Order placed for user ${userId}: ${action} ${quantity}×${symbol} → orderId=${orderId}`);
   return { orderId: String(orderId) };
@@ -211,16 +218,17 @@ async function getOrderStatus(orderId, userId, creds) {
     })
   );
 
-  const orders = res.data?.data ?? [];
+  const raw = Array.isArray(res.data) ? res.data[0] : res.data;
+  const orders = raw?.data ?? [];
   const o = Array.isArray(orders)
     ? orders.find(x => String(x.orderid ?? x.order_id ?? x.orderId) === String(orderId))
     : null;
   if (!o) return null;
 
-  const raw = (o.status ?? '').toLowerCase();
-  const status = raw.includes('reject') ? 'rejected'
-    : raw.includes('complete') ? 'complete'
-    : raw.includes('cancel')   ? 'cancelled'
+  const statusRaw = (o.status ?? '').toLowerCase();
+  const status = statusRaw.includes('reject') ? 'rejected'
+    : statusRaw.includes('complete') ? 'complete'
+    : statusRaw.includes('cancel')   ? 'cancelled'
     : 'open';
 
   return {
