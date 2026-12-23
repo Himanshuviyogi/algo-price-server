@@ -27,7 +27,7 @@ const crypto    = require('crypto');
 const speakeasy = require('speakeasy');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
-const MS_BASE = 'https://api.mstock.trade';
+const MS_BASE = 'https://api.miraeassetmaps.in';
 
 // ── Session cache ─────────────────────────────────────────────────────────────
 const _sessionCache  = new Map();
@@ -67,13 +67,13 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
 
   const opts = localAddress ? { localAddress } : {};
 
-  // Step 1 — login → refreshToken ───────────────────────────────────────────
+  // Step 1 — login → jwtToken directly (TypeB returns token in login response) ──
   const totp1 = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
 
   const r1 = await axios.post(
     `${MS_BASE}/openapi/typeb/connect/login`,
     { clientcode: clientId, password, totp: totp1, state: '' },
-    { headers: _jsonHdrs(), timeout: 15_000, validateStatus: () => true, ...opts }
+    { headers: _jsonHdrs({ 'X-PrivateKey': apiKey }), timeout: 15_000, validateStatus: () => true, ...opts }
   );
 
   const b1 = r1.data ?? {};
@@ -82,29 +82,10 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
     throw new Error(`MStock login failed: ${b1.message ?? `HTTP ${r1.status}`}`);
   }
 
-  const refreshToken = b1.data?.refreshToken ?? b1.data?.jwtToken;
-  if (!refreshToken) {
-    throw new Error(`MStock login: no refreshToken in response — ${JSON.stringify(b1).slice(0, 200)}`);
-  }
-
-  // Step 2 — verifytotp → jwtToken  (fresh TOTP — do NOT reuse totp1) ────────
-  const totp2 = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
-
-  const r2 = await axios.post(
-    `${MS_BASE}/openapi/typeb/session/verifytotp`,
-    { refreshToken, totp: totp2 },
-    { headers: _jsonHdrs({ 'X-PrivateKey': apiKey }), timeout: 15_000, validateStatus: () => true, ...opts }
-  );
-
-  const b2 = r2.data ?? {};
-  console.log(`[MStock] Step2 verifytotp → HTTP ${r2.status} status=${b2.status} msg=${b2.message}`);
-  if (b2.status !== true && b2.status !== 'true') {
-    throw new Error(`MStock TOTP verification failed: ${b2.message ?? `HTTP ${r2.status}`}`);
-  }
-
-  const jwtToken = b2.data?.jwtToken;
+  // Login returns jwtToken directly — no verifytotp step needed
+  const jwtToken = b1.data?.jwtToken;
   if (!jwtToken) {
-    throw new Error(`MStock: no jwtToken in verifytotp response — ${JSON.stringify(b2).slice(0, 200)}`);
+    throw new Error(`MStock login: no jwtToken in response — ${JSON.stringify(b1).slice(0, 200)}`);
   }
 
   console.log(`[MStock] ✅ Auth OK — client ${clientId}`);
