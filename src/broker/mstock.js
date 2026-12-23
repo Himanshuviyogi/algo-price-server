@@ -91,11 +91,11 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
     throw new Error(`MStock login failed: ${b1.message ?? `HTTP ${r1.status}`}`);
   }
 
-  // request_token may be nested at different depths depending on SDK version
+  // request_token / ugid — field name varies between SDK versions
   const d1 = b1.data?.data ?? b1.data ?? {};
-  const requestToken = d1.request_token ?? d1.requestToken ?? d1.jwtToken;
+  const requestToken = d1.request_token ?? d1.requestToken ?? d1.jwtToken ?? d1.ugid;
   if (!requestToken) {
-    throw new Error(`MStock login: no request_token in response — ${JSON.stringify(b1).slice(0, 200)}`);
+    throw new Error(`MStock login: no request_token/ugid in response — ${JSON.stringify(b1).slice(0, 300)}`);
   }
 
   // Step 2 — exchange request_token for access_token ─────────────────────────
