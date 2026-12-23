@@ -1,25 +1,25 @@
 /**
- * mstock.js — MStock (Mirae Asset) broker adapter
- * ──────────────────────────────────────────────────
- * Base URL : https://api.mstock.trade
+ * mstock.js — MStock (Mirae Asset MAPS) broker adapter
+ * ──────────────────────────────────────────────────────
+ * Base URL : https://api.miraeassetmaps.in
  *
  * Auth flow (Type B — two step):
  *   Step 1  POST /openapi/typeb/connect/login
  *           JSON: { clientcode, password, totp, state }
- *           header: X-Mirae-Version: 1
- *           → data.refreshToken
+ *           headers: X-Mirae-Version:1, X-PrivateKey:<apiKey>
+ *           → data.refreshToken  (short-lived, use for step 2 only)
  *
  *   Step 2  POST /openapi/typeb/session/verifytotp
- *           JSON: { refreshToken, totp }          ← fresh TOTP, NOT reused from step 1
- *           headers: X-Mirae-Version: 1, X-PrivateKey: <apiKey>
- *           → data.jwtToken
+ *           JSON: { refreshToken, totp }   ← fresh TOTP, not reused from step 1
+ *           headers: X-Mirae-Version:1, X-PrivateKey:<apiKey>
+ *           → data.jwtToken  (long-lived ~8h, use for all subsequent requests)
  *
- * All subsequent requests:
+ * All subsequent requests need BOTH:
  *   Authorization: Bearer <jwtToken>
+ *   X-PrivateKey:  <apiKey>
  *   X-Mirae-Version: 1
  *
  * Firestore fields: client_id, api_key, password, totp_secret
- * Server IP 103.147.160.80 must be set as Primary IP in MStock portal.
  */
 
 const axios     = require('axios');
@@ -41,39 +41,34 @@ const _fp = (c) =>
 function invalidateSession(userId) { _sessionCache.delete(userId); }
 
 // ── headers ───────────────────────────────────────────────────────────────────
-const _jsonHdrs = (extra = {}) => ({
+const _baseHdrs = (apiKey) => ({
   'X-Mirae-Version': '1',
   'Content-Type':    'application/json',
   'Accept':          'application/json',
-  ...extra,
+  'X-PrivateKey':    apiKey,
 });
 
-const _authHdrs = (jwtToken) => ({
+const _authHdrs = (jwtToken, apiKey) => ({
   'X-Mirae-Version': '1',
   'Authorization':   `Bearer ${jwtToken}`,
-  'X-UserType':      'USER',
-  'X-SourceID':      'WEB',
+  'X-PrivateKey':    apiKey,
   'Accept':          'application/json',
 });
 
 // ── loginWithCreds ────────────────────────────────────────────────────────────
 async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localAddress = null) {
-  if (!clientId || !apiKey || !password) {
-    throw new Error('MStock credentials incomplete — client_id, api_key and password are required');
-  }
-  if (!totpSecret) {
-    throw new Error('MStock requires a TOTP secret for automated login — please add your TOTP secret');
+  if (!clientId || !apiKey || !password || !totpSecret) {
+    throw new Error('MStock credentials incomplete — client_id, api_key, password and totp_secret are required');
   }
 
   const opts = localAddress ? { localAddress } : {};
 
-  // Step 1 — login → jwtToken directly (TypeB returns token in login response) ──
+  // Step 1 — login → refreshToken ───────────────────────────────────────────
   const totp1 = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
-
   const r1 = await axios.post(
     `${MS_BASE}/openapi/typeb/connect/login`,
     { clientcode: clientId, password, totp: totp1, state: '' },
-    { headers: _jsonHdrs({ 'X-PrivateKey': apiKey }), timeout: 15_000, validateStatus: () => true, ...opts }
+    { headers: _baseHdrs(apiKey), timeout: 15_000, validateStatus: () => true, ...opts }
   );
 
   const b1 = r1.data ?? {};
@@ -82,10 +77,29 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
     throw new Error(`MStock login failed: ${b1.message ?? `HTTP ${r1.status}`}`);
   }
 
-  // Login returns jwtToken directly — no verifytotp step needed
-  const jwtToken = b1.data?.jwtToken;
+  const refreshToken = b1.data?.refreshToken;
+  if (!refreshToken) {
+    throw new Error(`MStock login: no refreshToken in response — ${JSON.stringify(b1).slice(0, 200)}`);
+  }
+
+  // Step 2 — verifytotp → long-lived jwtToken ───────────────────────────────
+  // Generate a FRESH TOTP — do NOT reuse totp1
+  const totp2 = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
+  const r2 = await axios.post(
+    `${MS_BASE}/openapi/typeb/session/verifytotp`,
+    { refreshToken, totp: totp2 },
+    { headers: _baseHdrs(apiKey), timeout: 15_000, validateStatus: () => true, ...opts }
+  );
+
+  const b2 = r2.data ?? {};
+  console.log(`[MStock] Step2 verifytotp → HTTP ${r2.status} status=${b2.status} msg=${b2.message}`);
+  if (b2.status !== true && b2.status !== 'true') {
+    throw new Error(`MStock TOTP verification failed: ${b2.message ?? `HTTP ${r2.status}`}`);
+  }
+
+  const jwtToken = b2.data?.jwtToken;
   if (!jwtToken) {
-    throw new Error(`MStock login: no jwtToken in response — ${JSON.stringify(b1).slice(0, 200)}`);
+    throw new Error(`MStock: no jwtToken in verifytotp response — ${JSON.stringify(b2).slice(0, 200)}`);
   }
 
   console.log(`[MStock] ✅ Auth OK — client ${clientId}`);
@@ -113,8 +127,7 @@ async function getSessionForUser(userId, creds) {
     expiresAt:    Date.now() + SESSION_TTL_MS,
   });
 
-  console.log(`[MStock] ✅ Session cached for user ${userId} — client ${creds.clientId}` +
-    (effectiveAddr ? ` ip=${effectiveAddr}` : ''));
+  console.log(`[MStock] ✅ Session cached for user ${userId} — client ${creds.clientId}`);
   return { jwtToken: sess.jwtToken, clientId: sess.clientId, apiKey: sess.apiKey, localAddress: effectiveAddr };
 }
 
@@ -148,7 +161,7 @@ async function placeOrderForUser({
   const doPlace = (addr) => axios.post(
     `${MS_BASE}/openapi/typeb/orders/regular`,
     body,
-    { headers: _authHdrs(sess.jwtToken), timeout: 15_000, validateStatus: () => true, ...(addr && { localAddress: addr }) }
+    { headers: _authHdrs(sess.jwtToken, sess.apiKey), timeout: 15_000, validateStatus: () => true, ...(addr && { localAddress: addr }) }
   );
 
   let res = await withIpFallback(userId, sess.localAddress, doPlace);
@@ -158,7 +171,7 @@ async function placeOrderForUser({
     const sess2 = await getSessionForUser(userId, creds);
     res = await axios.post(
       `${MS_BASE}/openapi/typeb/orders/regular`, body,
-      { headers: _authHdrs(sess2.jwtToken), timeout: 15_000, validateStatus: () => true, ...(sess2.localAddress && { localAddress: sess2.localAddress }) }
+      { headers: _authHdrs(sess2.jwtToken, sess2.apiKey), timeout: 15_000, validateStatus: () => true, ...(sess2.localAddress && { localAddress: sess2.localAddress }) }
     );
   }
 
@@ -181,7 +194,7 @@ async function getOrderStatus(orderId, userId, creds) {
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
     axios.get(`${MS_BASE}/openapi/typeb/orders`, {
-      headers: _authHdrs(sess.jwtToken),
+      headers: _authHdrs(sess.jwtToken, sess.apiKey),
       timeout: 10_000,
       validateStatus: () => true,
       ...(addr && { localAddress: addr }),
