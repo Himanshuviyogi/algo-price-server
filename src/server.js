@@ -1180,11 +1180,12 @@ app.post('/broker/verify/kotak_neo', async (req, res) => {
 });
 
 // ── POST /broker/verify/mstock ────────────────────────────────────────────────
-// MStock Type-B two-step auth:
-//   Step 1 — POST /openapi/typeb/connect/login  (clientcode + password + totp, JSON)
-//   Step 2 — POST /openapi/typeb/session/verifytotp or /session/token
-//             (refreshToken + totp/otp, header: X-PrivateKey = api_key)
-// Portal issues ONE key only — no separate api_secret.
+// MStock Type-A auth (portal API Type = "A"):
+//   Base: https://api.miraeassetmaps.in/
+//   Step 1 — POST openapi/typea/connect/login  (form: Username + Password)
+//   Step 2 — POST openapi/typea/session/token  (form: api_key + request_token + checksum)
+//   checksum = SHA-256(api_key + request_token + api_key)  — no separate secret
+//   Server IP 103.147.160.80 must be set as Primary IP in MStock portal.
 // Required Firestore fields: client_id, api_key, password
 // Optional: totp_secret
 app.post('/broker/verify/mstock', async (req, res) => {
