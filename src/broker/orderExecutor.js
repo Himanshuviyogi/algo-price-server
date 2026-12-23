@@ -123,7 +123,7 @@ async function _getActiveBroker(userId) {
     if (b.brokerId === 'dhan')       return !!(b.data.client_id && b.data.access_token);
     if (b.brokerId === 'alice_blue') return !!(b.data.user_session);
     if (b.brokerId === 'kotak_neo')  return !!(b.data.access_token && b.data.client_id && b.data.mobile && b.data.pin && b.data.totp_secret);
-    if (b.brokerId === 'mstock')     return !!(b.data.client_id && b.data.api_key && b.data.password);
+    if (b.brokerId === 'mstock')     return !!(b.data.client_id && b.data.api_key && b.data.password && b.data.totp_secret);
     if (b.brokerId === 'shoonya')    return !!(b.data.client_id && b.data.pin && b.data.totp_secret && b.data.vendor_code && b.data.api_secret);
     if (b.brokerId === 'zerodha')    return !!(b.data.api_key && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());
     if (b.brokerId === 'fyers')      return !!(b.data.app_id && b.data.access_token && (b.data.token_expires_at ?? 0) > Date.now());

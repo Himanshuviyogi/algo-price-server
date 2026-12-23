@@ -1180,14 +1180,11 @@ app.post('/broker/verify/kotak_neo', async (req, res) => {
 });
 
 // ── POST /broker/verify/mstock ────────────────────────────────────────────────
-// MStock Type-A auth (portal API Type = "A"):
-//   Base: https://api.miraeassetmaps.in/
-//   Step 1 — POST openapi/typea/connect/login  (form: Username + Password)
-//   Step 2 — POST openapi/typea/session/token  (form: api_key + request_token + checksum)
-//   checksum = SHA-256(api_key + request_token + api_key)  — no separate secret
-//   Server IP 103.147.160.80 must be set as Primary IP in MStock portal.
-// Required Firestore fields: client_id, api_key, password
-// Optional: totp_secret
+// MStock Type-B auth — api.mstock.trade
+//   Step 1 — POST /openapi/typeb/connect/login  (JSON: clientcode+password+totp)
+//   Step 2 — POST /openapi/typeb/session/verifytotp  (JSON: refreshToken+totp, header X-PrivateKey)
+//   TOTP secret is REQUIRED — no headless login without it.
+// Required Firestore fields: client_id, api_key, password, totp_secret
 app.post('/broker/verify/mstock', async (req, res) => {
   try {
     const idToken = (req.headers.authorization || '').replace('Bearer ', '');
@@ -1198,8 +1195,8 @@ app.post('/broker/verify/mstock', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('mstock').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
-    if (!d.client_id || !d.api_key || !d.password) {
-      return res.status(400).json({ success: false, error: 'client_id, api_key and password are required' });
+    if (!d.client_id || !d.api_key || !d.password || !d.totp_secret) {
+      return res.status(400).json({ success: false, error: 'client_id, api_key, password and totp_secret are required' });
     }
     const ms = require('./broker/mstock');
     try {
