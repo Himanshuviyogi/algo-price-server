@@ -77,6 +77,7 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
   );
 
   const b1 = r1.data ?? {};
+  console.log(`[MStock] Step1 login → HTTP ${r1.status} status=${b1.status} msg=${b1.message}`);
   if (b1.status !== true && b1.status !== 'true') {
     throw new Error(`MStock login failed: ${b1.message ?? `HTTP ${r1.status}`}`);
   }
@@ -96,6 +97,7 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
   );
 
   const b2 = r2.data ?? {};
+  console.log(`[MStock] Step2 verifytotp → HTTP ${r2.status} status=${b2.status} msg=${b2.message}`);
   if (b2.status !== true && b2.status !== 'true') {
     throw new Error(`MStock TOTP verification failed: ${b2.message ?? `HTTP ${r2.status}`}`);
   }
