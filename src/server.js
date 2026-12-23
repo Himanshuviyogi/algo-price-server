@@ -1195,6 +1195,7 @@ app.post('/broker/verify/mstock', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('mstock').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
+    console.log(`[MStock verify] uid=${uid} fields: client_id=${!!d.client_id} api_key=${!!d.api_key} password=${!!d.password} totp_secret=${!!d.totp_secret}`);
     if (!d.client_id || !d.api_key || !d.password || !d.totp_secret) {
       return res.status(400).json({ success: false, error: 'client_id, api_key, password and totp_secret are required' });
     }
