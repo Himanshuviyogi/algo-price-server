@@ -98,12 +98,18 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
     throw new Error(`MStock login: no request_token/ugid in response — ${JSON.stringify(b1).slice(0, 300)}`);
   }
 
-  // Step 2 — exchange request_token for access_token ─────────────────────────
-  // checksum = SHA-256(api_key + request_token + api_key)
-  // (api_key doubles as the "secret" in the TypeA flow — no separate secret field)
-  const checksum = crypto.createHash('sha256')
-    .update(apiKey + requestToken + apiKey)
-    .digest('hex');
+  // Step 2 — exchange ugid/request_token for access_token ────────────────────
+  // Generate a FRESH TOTP right before this call (not reused from step 1)
+  // so the code is in the current 30-second window.
+  // The 'checksum' field for TypeA = current TOTP code (if TOTP enabled),
+  // or the SHA-256(api_key + request_token + api_key) for non-TOTP accounts.
+  const totpNow = totpSecret
+    ? speakeasy.totp({ secret: totpSecret, encoding: 'base32' })
+    : null;
+
+  const checksum = totpNow
+    ? totpNow
+    : crypto.createHash('sha256').update(apiKey + requestToken + apiKey).digest('hex');
 
   const r2 = await _postForm(
     `${MS_BASE}openapi/typea/session/token`,
@@ -125,11 +131,13 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
   }
 
   // Step 3 (optional) — TOTP verify ──────────────────────────────────────────
-  if (totpSecret) {
-    const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
+  // Only needed if session/token does not consume the TOTP itself.
+  // Try it non-fatally in case the account requires a separate verifytotp call.
+  if (totpSecret && !accessToken) {
+    const totp2 = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
     const r3 = await _postForm(
       `${MS_BASE}openapi/typea/session/verifytotp`,
-      { api_key: apiKey, totp },
+      { api_key: apiKey, totp: totp2 },
       {},
       localAddress
     );
@@ -138,7 +146,6 @@ async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localA
       const d3 = b3.data?.data ?? b3.data ?? {};
       accessToken = d3.access_token ?? d3.accessToken ?? accessToken;
     }
-    // non-fatal if TOTP verify fails — we already have an accessToken
   }
 
   return { accessToken, apiKey, clientId };
