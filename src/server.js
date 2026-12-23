@@ -1180,10 +1180,12 @@ app.post('/broker/verify/kotak_neo', async (req, res) => {
 });
 
 // ── POST /broker/verify/mstock ────────────────────────────────────────────────
-// MStock Type-B two-step auth:
-//   Step 1 — POST /openapi/typeb/connect/login  (clientcode + password + totp)
-//   Step 2 — POST /openapi/typeb/session/verifytotp  (refreshToken + totp + X-PrivateKey)
-// Required Firestore fields: client_id, api_key, password, totp_secret
+// MStock Type-A auth flow:
+//   Step 1 — POST openapi/typea/connect/login  (Username + Password, form-encoded)
+//   Step 2 — POST openapi/typea/session/token  (api_key + request_token + checksum)
+//   checksum = SHA-256(api_key + request_token + api_secret)
+// Required Firestore fields: client_id, api_key, api_secret, password
+// Optional: totp_secret
 app.post('/broker/verify/mstock', async (req, res) => {
   try {
     const idToken = (req.headers.authorization || '').replace('Bearer ', '');
@@ -1194,14 +1196,15 @@ app.post('/broker/verify/mstock', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('mstock').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
-    if (!d.client_id || !d.api_key || !d.password) {
-      return res.status(400).json({ success: false, error: 'client_id, api_key and password are required' });
+    if (!d.client_id || !d.api_key || !d.api_secret || !d.password) {
+      return res.status(400).json({ success: false, error: 'client_id, api_key, api_secret and password are required' });
     }
     const ms = require('./broker/mstock');
     try {
       await ms.loginWithCreds({
         clientId:   d.client_id,
         apiKey:     d.api_key,
+        apiSecret:  d.api_secret,
         password:   d.password,
         totpSecret: d.totp_secret ?? null,
       });
