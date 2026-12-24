@@ -66,19 +66,19 @@ async function run() {
 
   const baseOrder = {
     uid,
-    actid:        uid,
-    exch:         'NSE',
-    tradingsymbol: 'SBIN-EQ',
-    qty:          '1',
-    prc:          '0',
-    trgprc:       '0',
-    dscqty:       '0',
-    prd:          'I',       // I=Intraday, C=CNC, M=NRML
-    trantype:     'B',       // B=Buy, S=Sell
-    prctyp:       'MKT',     // MKT, LMT, SL, SL-M
-    ret:          'DAY',
-    remarks:      'test',
-    ordersource:  'API',
+    actid:       uid,
+    exch:        'NSE',
+    tsym:        'SBIN-EQ',   // Shoonya uses tsym not tradingsymbol
+    qty:         '1',
+    prc:         '0',
+    trgprc:      '0',
+    dscqty:      '0',
+    prd:         'I',
+    trantype:    'B',
+    prctyp:      'MKT',
+    ret:         'DAY',
+    remarks:     'test',
+    ordersource: 'API',
   };
 
   // Variant 1: without susertoken in body (new OAuth)

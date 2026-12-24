@@ -146,20 +146,20 @@ async function placeOrderForUser({
   const sess = await getSessionForUser(userId, creds);
 
   const orderPayload = {
-    uid:           creds.userId,
-    actid:         creds.userId,
-    exch:          'NSE',
-    tradingsymbol: symbol.toUpperCase(),
-    qty:           String(quantity),
-    prc:           String(price ?? 0),
-    trgprc:        String(triggerPrice ?? 0),
-    dscqty:        '0',
-    prd:           _mapProduct(productType),
-    trantype:      action.toUpperCase() === 'BUY' ? 'B' : 'S',
-    prctyp:        _mapOrderType(orderType),
-    ret:           validity.toUpperCase(),
-    remarks:       'stockara',
-    ordersource:   'API',
+    uid:      creds.userId,
+    actid:    creds.userId,
+    exch:     'NSE',
+    tsym:     symbol.toUpperCase(),   // Shoonya uses tsym not tradingsymbol
+    qty:      String(quantity),
+    prc:      String(price ?? 0),
+    trgprc:   String(triggerPrice ?? 0),
+    dscqty:   '0',
+    prd:      _mapProduct(productType),
+    trantype: action.toUpperCase() === 'BUY' ? 'B' : 'S',
+    prctyp:   _mapOrderType(orderType),  // prctyp not prctype
+    ret:      validity.toUpperCase(),
+    remarks:  'stockara',
+    ordersource: 'API',
   };
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
