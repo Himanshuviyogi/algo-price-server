@@ -1215,6 +1215,8 @@ app.post('/broker/verify/mstock', async (req, res) => {
 });
 
 // ── POST /broker/verify/shoonya ───────────────────────────────────────────────
+// Shoonya now uses OAuth — this endpoint just validates that app_key + secret_code
+// are saved and returns the OAuth login URL for the WebView to open.
 app.post('/broker/verify/shoonya', async (req, res) => {
   try {
     const idToken = (req.headers.authorization || '').replace('Bearer ', '');
@@ -1225,14 +1227,58 @@ app.post('/broker/verify/shoonya', async (req, res) => {
     const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('shoonya').get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Credentials not found' });
     const d = snap.data();
-    if (!d.client_id || !d.pin || !d.totp_secret || !d.vendor_code || !d.api_secret)
-      return res.status(400).json({ success: false, error: 'client_id, pin, totp_secret, vendor_code and api_secret are required' });
+    if (!d.app_key || !d.secret_code)
+      return res.status(400).json({ success: false, error: 'app_key and secret_code are required' });
+    // If token already exists and not expired, mark connected
+    if (d.susertoken && (d.token_expires_at ?? 0) > Date.now()) {
+      await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+      return res.json({ success: true });
+    }
+    // No valid token yet — signal OAuth login required
+    const sh = require('./broker/shoonya');
+    const loginUrl = sh.buildLoginUrl({ appKey: d.app_key, uid });
+    res.json({ success: false, requires_oauth: true, loginUrl, error: 'Shoonya OAuth login required' });
+  } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+// ── GET /oauth/login/shoonya?uid= ─────────────────────────────────────────────
+app.get('/oauth/login/shoonya', async (req, res) => {
+  try {
+    const { uid } = req.query;
+    if (!uid) return res.status(400).json({ error: 'uid required' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('shoonya').get();
+    if (!snap.exists) return res.status(404).json({ error: 'Shoonya credentials not saved' });
+    const d = snap.data();
+    if (!d.app_key) return res.status(400).json({ error: 'app_key not saved' });
+    const sh = require('./broker/shoonya');
+    const loginUrl = sh.buildLoginUrl({ appKey: d.app_key, uid });
+    res.json({ loginUrl });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ── POST /oauth/exchange/shoonya ──────────────────────────────────────────────
+// Called by the app after WebView captures ?code=&state= from the redirect.
+app.post('/oauth/exchange/shoonya', async (req, res) => {
+  try {
+    const { uid, auth_code } = req.body;
+    if (!uid || !auth_code) return res.status(400).json({ success: false, error: 'uid and auth_code are required' });
+    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('shoonya').get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Shoonya credentials not saved' });
+    const d = snap.data();
+    if (!d.app_key || !d.secret_code) return res.status(400).json({ success: false, error: 'app_key and secret_code required' });
     const sh = require('./broker/shoonya');
     let session;
-    try { session = await sh.loginWithCreds({ clientId: d.client_id, pin: d.pin, totpSecret: d.totp_secret, vendorCode: d.vendor_code, apiSecret: d.api_secret }); }
-    catch (e) { return res.json({ success: false, error: e.message }); }
-    await snap.ref.update({ is_connected: true, user_token: session.userToken, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
-    console.log(`[BrokerVerify] ✅ Shoonya verified for ${uid}`);
+    try {
+      session = await sh.exchangeToken({ appKey: d.app_key, secretCode: d.secret_code, authCode: auth_code });
+    } catch (e) { return res.json({ success: false, error: e.message }); }
+    await snap.ref.update({
+      is_connected:      true,
+      susertoken:        session.susertoken,
+      user_id:           session.userId ?? d.user_id ?? '',
+      token_expires_at:  Date.now() + 24 * 60 * 60 * 1000,
+      last_verified_at:  admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[OAuth/Shoonya] ✅ Token saved for ${uid}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
