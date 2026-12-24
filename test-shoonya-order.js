@@ -68,14 +68,14 @@ async function run() {
     uid,
     actid:       uid,
     exch:        'NSE',
-    tsym:        'SBIN-EQ',   // Shoonya uses tsym not tradingsymbol
+    tsym:        'SBIN-EQ',
     qty:         '1',
-    prc:         '0',
+    prc:         '800',      // LMT price — use a valid price (SBIN ~800)
     trgprc:      '0',
     dscqty:      '0',
     prd:         'I',
     trantype:    'B',
-    prctyp:      'MKT',
+    prctyp:      'LMT',      // LMT required — MKT not allowed for API orders
     ret:         'DAY',
     remarks:     'test',
     ordersource: 'API',

@@ -134,7 +134,7 @@ function _mapProduct(p) {
 }
 
 function _mapOrderType(t) {
-  const m = { LIMIT: 'LMT', MARKET: 'MKT', SL: 'SL', 'SL-M': 'SL-M' };
+  const m = { LIMIT: 'LMT', MARKET: 'LMT', SL: 'SL-LMT', 'SL-M': 'SL-LMT' };
   return m[(t ?? 'LIMIT').toUpperCase()] ?? 'LMT';
 }
 
