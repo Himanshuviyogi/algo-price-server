@@ -174,6 +174,14 @@ async function placeOrderForUser({
   const d = Array.isArray(res.data) ? res.data[0] : res.data;
   if (res.status >= 400 || d?.stat !== 'Ok' || !d?.NOrdNo) {
     const msg = d?.emsg ?? d?.message ?? JSON.stringify(res.data).slice(0, 200);
+    // Session expired — invalidate cache so the next attempt loads the latest
+    // userSession from Firestore (user may have reconnected via the app).
+    if (res.status === 401 || res.status === 403 ||
+        (msg ?? '').toLowerCase().includes('session') ||
+        (msg ?? '').toLowerCase().includes('token')) {
+      invalidateSession(userId);
+      throw new Error('Alice Blue session expired — please reconnect your broker in the app');
+    }
     throw new Error(`Alice Blue order rejected: ${msg}`);
   }
 

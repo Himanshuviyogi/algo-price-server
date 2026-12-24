@@ -35,7 +35,10 @@ const NEO_FIN_KEY   = 'neotradeapi';
 
 // Session cache
 const _sessionCache  = new Map();
-const SESSION_TTL_MS = 90 * 60 * 1000; // 90 minutes
+// Kotak Neo trade tokens have no published expiry but fail after ~3–4 hours.
+// Use 3.5 hours so we re-login proactively mid-session rather than waiting
+// for a live order to surface a 401.
+const SESSION_TTL_MS = 3.5 * 60 * 60 * 1000;
 
 const _credsFingerprint = (c) =>
   crypto.createHash('sha256')
@@ -232,26 +235,37 @@ async function placeOrderForUser({
     tt: action.toUpperCase() === 'BUY' ? 'B' : 'S',
   });
 
-  const headers = {
-    'Auth':         sess.tradeToken,
-    'Sid':          sess.tradeSid,
+  const _buildHeaders = (s) => ({
+    'Auth':         s.tradeToken,
+    'Sid':          s.tradeSid,
     'neo-fin-key':  NEO_FIN_KEY,
     'Content-Type': 'application/x-www-form-urlencoded',
     'Accept':       'application/json',
-  };
+  });
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const _doPlace = (s, addr) =>
     axios.post(
-      `${sess.baseUrl}/quick/order/rule/ms/place`,
+      `${s.baseUrl}/quick/order/rule/ms/place`,
       qs.stringify({ jData }),
       {
-        headers,
+        headers: _buildHeaders(s),
         timeout: 15_000,
         validateStatus: () => true,
         ...(addr && { localAddress: addr }),
       }
-    )
-  );
+    );
+
+  let res = await withIpFallback(userId, sess.localAddress, (addr) => _doPlace(sess, addr));
+
+  // Kotak Neo returns 401/403 when the trade token has expired mid-session.
+  // Re-login once and retry rather than failing the order.
+  if (res.status === 401 || res.status === 403 ||
+      (res.data?.message ?? '').toLowerCase().includes('token')) {
+    console.warn(`[KotakNeo] Token expired for user ${userId} — re-logging in`);
+    invalidateSession(userId);
+    const sess2 = await getSessionForUser(userId, creds);
+    res = await withIpFallback(userId, sess2.localAddress, (addr) => _doPlace(sess2, addr));
+  }
 
   const d = res.data?.data ?? res.data;
   if (res.status >= 400 || !d?.nOrdNo) {

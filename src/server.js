@@ -919,6 +919,17 @@ app.post('/broker/verify', async (req, res) => {
         user_id:          session.userId ?? null,
         user_name:        session.userName ?? null,
         access_token:     session.accessToken,
+        // Upstox tokens expire at 03:30 AM IST the following day.
+        // Store the expiry so the morning expiry sweep can notify users
+        // if for some reason the TOTP re-login fails overnight.
+        token_expires_at: (() => {
+          const IST = 5.5 * 60 * 60 * 1000;
+          const istNow = new Date(Date.now() + IST);
+          const target = new Date(istNow.getTime());
+          target.setUTCHours(3, 30, 0, 0); // 03:30 IST = 22:00 UTC previous day
+          if (istNow.getTime() >= target.getTime()) target.setUTCDate(target.getUTCDate() + 1);
+          return target.getTime();
+        })(),
         last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
       });
 
@@ -1938,6 +1949,77 @@ setInterval(async () => {
     console.error('[ScripMaster] Daily refresh failed:', err.message);
   }
 }, 60_000); // runs every minute, acts only in the target window
+
+// ── Broker token expiry sweep — runs at 06:15 AM IST (00:45 UTC) Mon–Fri ─────
+// All OAuth/manual brokers (Zerodha, Fyers, Shoonya, Dhan, AliceBlue) have
+// tokens that expire overnight.  This sweep marks them is_connected:false in
+// Firestore so the Flutter app shows the reconnect banner immediately when the
+// user opens the app in the morning, rather than failing silently on the first
+// order of the day.
+//
+// TOTP brokers (AngelOne, Upstox, MStock, KotakNeo, Groww) auto-login — we
+// leave their is_connected flag alone.
+
+const EXPIRING_BROKERS = ['zerodha', 'fyers', 'shoonya', 'dhan', 'alice_blue'];
+let _lastExpirySweptDate = '';
+
+setInterval(async () => {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+
+  // Run once per weekday at 06:15 AM IST (00:45 UTC)
+  const istDateStr  = nowIst.toISOString().slice(0, 10);
+  const utcHour     = nowIst.getUTCHours();
+  const utcMin      = nowIst.getUTCMinutes();
+  const istDayOfWeek = nowIst.getUTCDay();
+
+  if (istDayOfWeek === 0 || istDayOfWeek === 6) return; // skip weekends
+  if (istDateStr === _lastExpirySweptDate)       return; // already ran today
+  if (utcHour !== 0 || utcMin < 45)              return; // 00:45 UTC = 06:15 IST
+
+  _lastExpirySweptDate = istDateStr;
+  console.log('[BrokerExpiry] Running broker token expiry sweep...');
+
+  try {
+    const db = admin.firestore();
+    const snap = await db.collectionGroup('broker_connections').get();
+
+    const batch = db.batch();
+    let flagged = 0;
+
+    for (const doc of snap.docs) {
+      const d = doc.data();
+      const brokerId = doc.id;
+      if (!EXPIRING_BROKERS.includes(brokerId)) continue;
+      if (!d.is_connected) continue; // already disconnected
+
+      // For token-based brokers, check expiry timestamp
+      const expiresAt = d.token_expires_at ?? 0;
+      if (!expiresAt || expiresAt > Date.now()) continue; // not expired yet
+
+      batch.update(doc.ref, {
+        is_connected:   false,
+        disconnected_reason: 'token_expired',
+        disconnected_at:     admin.firestore.FieldValue.serverTimestamp(),
+      });
+      flagged++;
+
+      // Derive the userId for logging (path: users/{uid}/broker_connections/{brokerId})
+      const pathParts = doc.ref.path.split('/');
+      const uid = pathParts[1] ?? 'unknown';
+      console.log(`[BrokerExpiry] Marked ${brokerId} expired for user ${uid}`);
+    }
+
+    if (flagged > 0) {
+      await batch.commit();
+      console.log(`[BrokerExpiry] Flagged ${flagged} expired broker connection(s) as disconnected.`);
+    } else {
+      console.log('[BrokerExpiry] No expired broker connections found.');
+    }
+  } catch (err) {
+    console.error('[BrokerExpiry] Sweep failed:', err.message);
+  }
+}, 60_000); // check every minute, acts only in the target window
 
 // ── Broker connection ─────────────────────────────────────────────────────────
 
