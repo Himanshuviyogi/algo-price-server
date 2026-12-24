@@ -40,8 +40,17 @@ const _fp = (c) =>
 function invalidateSession(userId) { _sessionCache.delete(userId); }
 
 // All Shoonya endpoints use Content-Type: text/plain with raw jData=<json>
+// Auth token goes in Authorization: Bearer header (new OAuth API)
 function _jbody(obj) {
   return `jData=${JSON.stringify(obj)}`;
+}
+
+function _authHeaders(susertoken) {
+  return {
+    'Content-Type':  'text/plain',
+    'Accept':        'application/json',
+    'Authorization': `Bearer ${susertoken}`,
+  };
 }
 
 function _tokenExpiresAt() {
@@ -139,7 +148,6 @@ async function placeOrderForUser({
   const orderPayload = {
     uid:           creds.userId,
     actid:         creds.userId,
-    susertoken:    sess.susertoken,
     exch:          'NSE',
     tradingsymbol: symbol.toUpperCase(),
     qty:           String(quantity),
@@ -156,7 +164,7 @@ async function placeOrderForUser({
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
     axios.post(SH_ORDER, _jbody(orderPayload), {
-      headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
+      headers: _authHeaders(sess.susertoken),
       timeout: 15_000,
       validateStatus: () => true,
       ...(addr && { localAddress: addr }),
@@ -177,11 +185,11 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const payload = { uid: creds.userId, susertoken: sess.susertoken, norenordno: String(orderId) };
+  const payload = { uid: creds.userId, norenordno: String(orderId) };
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
     axios.post(SH_HIST, _jbody(payload), {
-      headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
+      headers: _authHeaders(sess.susertoken),
       timeout: 10_000,
       validateStatus: () => true,
       ...(addr && { localAddress: addr }),
