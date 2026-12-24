@@ -19,7 +19,6 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const qs     = require('querystring');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 const SH_BASE     = 'https://api.shoonya.com/NorenWClientAPI';
@@ -40,8 +39,9 @@ const _fp = (c) =>
 
 function invalidateSession(userId) { _sessionCache.delete(userId); }
 
-function _jdata(obj) {
-  return qs.stringify({ jData: JSON.stringify(obj), jKey: 'NORENAPI' });
+// All Shoonya endpoints use Content-Type: text/plain with raw jData=<json>
+function _jbody(obj) {
+  return `jData=${JSON.stringify(obj)}`;
 }
 
 function _tokenExpiresAt() {
@@ -70,9 +70,9 @@ async function exchangeToken({ appKey, secretCode, authCode }, localAddress = nu
 
   const res = await axios.post(
     `${SH_BASE}/GenAcsTok`,
-    _jdata({ code: authCode, checksum }),
+    `jData=${JSON.stringify({ code: authCode, checksum })}`,
     {
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+      headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
       timeout: 15_000,
       validateStatus: () => true,
       ...(localAddress && { localAddress }),
@@ -155,8 +155,8 @@ async function placeOrderForUser({
   };
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
-    axios.post(SH_ORDER, _jdata(orderPayload), {
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+    axios.post(SH_ORDER, _jbody(orderPayload), {
+      headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
       timeout: 15_000,
       validateStatus: () => true,
       ...(addr && { localAddress: addr }),
@@ -180,8 +180,8 @@ async function getOrderStatus(orderId, userId, creds) {
   const payload = { uid: creds.userId, susertoken: sess.susertoken, norenordno: String(orderId) };
 
   const res = await withIpFallback(userId, sess.localAddress, (addr) =>
-    axios.post(SH_HIST, _jdata(payload), {
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+    axios.post(SH_HIST, _jbody(payload), {
+      headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
       timeout: 10_000,
       validateStatus: () => true,
       ...(addr && { localAddress: addr }),
