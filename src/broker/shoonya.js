@@ -145,11 +145,15 @@ async function placeOrderForUser({
 }) {
   const sess = await getSessionForUser(userId, creds);
 
+  // Shoonya NSE equity symbols require '-EQ' suffix (e.g. SBIN → SBIN-EQ)
+  const sym = symbol.toUpperCase();
+  const tsym = sym.includes('-') ? sym : `${sym}-EQ`;
+
   const orderPayload = {
     uid:      creds.userId,
     actid:    creds.userId,
     exch:     'NSE',
-    tsym:     symbol.toUpperCase(),   // Shoonya uses tsym not tradingsymbol
+    tsym,
     qty:      String(quantity),
     prc:      String(price ?? 0),
     trgprc:   String(triggerPrice ?? 0),
