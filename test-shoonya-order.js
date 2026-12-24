@@ -50,12 +50,16 @@ async function run() {
     { headers: authHdrs, timeout: 10000, validateStatus: () => true }
   );
   console.log('  HTTP:', ob.status, '| stat:', ob.data?.stat, '| msg:', ob.data?.emsg ?? (Array.isArray(ob.data) ? ob.data.length + ' orders' : ''));
-  if (ob.data?.stat === 'Not_Ok') {
+  if (ob.data?.stat === 'Not_Ok' && ob.data?.emsg?.includes('Invalid Session')) {
     console.log('  ❌ Session invalid —', ob.data?.emsg);
     console.log('  Please reconnect Shoonya in the app.');
     return;
   }
-  console.log('  ✅ Session valid');
+  if (ob.data?.stat === 'Not_Ok') {
+    console.log('  ⚠️  OrderBook failed:', ob.data?.emsg, '— continuing with order test anyway...');
+  } else {
+    console.log('  ✅ Session valid');
+  }
 
   // ── Try different order body formats ──────────────────────────
   console.log('\n[3] Testing order placement (SBIN, 1 qty, MKT, MIS)...');
