@@ -1032,7 +1032,15 @@ app.post('/broker/verify/dhan', async (req, res) => {
     const dhanAdapter = require('./broker/dhan');
     try { await dhanAdapter.loginWithCreds({ clientId: d.client_id, accessToken: d.access_token }); }
     catch (e) { return res.json({ success: false, error: e.message }); }
-    await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
+    await snap.ref.update({
+      is_connected:        true,
+      disconnected_reason: admin.firestore.FieldValue.delete(),
+      disconnected_at:     admin.firestore.FieldValue.delete(),
+      // Dhan tokens expire at midnight IST — store the expiry so the Flutter
+      // expiry sweep and the amber reconnect tier both work correctly.
+      token_expires_at:    dhanAdapter.midnightIst(),
+      last_verified_at:    admin.firestore.FieldValue.serverTimestamp(),
+    });
     console.log(`[BrokerVerify] ✅ Dhan verified for ${uid}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }

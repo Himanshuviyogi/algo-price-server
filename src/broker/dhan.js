@@ -2,7 +2,16 @@
  * dhan.js — Dhan broker adapter
  * ──────────────────────────────
  * Auth: Access token (no TOTP). User pastes their daily access token.
- * Firestore fields: client_id, access_token
+ * Firestore fields: client_id, access_token, token_expires_at
+ *
+ * Token lifetime: Dhan tokens expire at midnight IST of the day they are
+ * generated. There is no login API — the token is a static value the user
+ * copies from the Dhan app. We therefore:
+ *   1. Store token_expires_at = midnight IST at verify time (server.js).
+ *   2. Validate the token on every session resolution (short 30-min cache).
+ *   3. On any 401/403 — during validation OR during order placement — write
+ *      is_connected:false + disconnected_reason:'token_expired' directly to
+ *      Firestore so the Flutter app shows the reconnect card immediately.
  *
  * Dhan API v2: https://api.dhan.co/v2
  *
@@ -13,10 +22,51 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
+const admin  = require('firebase-admin');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 const DHAN_BASE   = 'https://api.dhan.co/v2';
 const MASTER_URL  = 'https://images.dhan.co/api-data/api-scrip-master.csv';
+
+// ── Midnight IST helper ───────────────────────────────────────────────────────
+// Returns ms epoch of midnight IST (00:00 IST = 18:30 UTC previous day).
+// Dhan tokens expire at the end of the trading day — midnight IST is the safe
+// ceiling. If called after 18:30 UTC (i.e. past midnight IST), returns the
+// NEXT midnight IST so a token generated late at night gets a full day.
+function _midnightIst() {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const istNow = new Date(Date.now() + IST_OFFSET_MS);
+  // Next midnight IST = today's date at 00:00 IST + 1 day
+  const target = new Date(istNow);
+  target.setUTCHours(18, 30, 0, 0); // 18:30 UTC = 00:00 IST next day
+  if (Date.now() >= target.getTime()) {
+    target.setUTCDate(target.getUTCDate() + 1);
+  }
+  return target.getTime();
+}
+
+// ── _markExpiredInFirestore ───────────────────────────────────────────────────
+// Called whenever Dhan returns 401/403. Writes is_connected:false +
+// disconnected_reason:'token_expired' so the Flutter expiry tier shows
+// immediately without waiting for the 7 AM Cloud Function sweep.
+async function _markExpiredInFirestore(userId) {
+  try {
+    const db = admin.firestore();
+    // Resolve uid → Firestore path. userId here is the Firebase UID.
+    await db
+      .collection('users').doc(userId)
+      .collection('broker_connections').doc('dhan')
+      .update({
+        is_connected:        false,
+        disconnected_reason: 'token_expired',
+        disconnected_at:     admin.firestore.FieldValue.serverTimestamp(),
+      });
+    console.log(`[Dhan] ⚠️  Marked dhan expired in Firestore for user ${userId}`);
+  } catch (e) {
+    // Non-fatal — the order error is still thrown to the caller
+    console.warn(`[Dhan] Could not write expiry to Firestore for ${userId}: ${e.message}`);
+  }
+}
 
 // ── Instrument master ─────────────────────────────────────────────────────────
 // Downloads Dhan's CSV master and builds symbol → securityId map.
@@ -82,7 +132,9 @@ async function _getSecurityId(symbol) {
 
 // ── Session cache ─────────────────────────────────────────────────────────────
 const _sessionCache = new Map();
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours (tokens are daily)
+// 30 minutes — short enough to catch a revoked/expired token within the same
+// session, without hammering /fundlimit on every order.
+const SESSION_TTL_MS = 30 * 60 * 1000;
 
 const _credsFingerprint = (c) =>
   crypto.createHash('sha256')
@@ -95,18 +147,18 @@ function invalidateSession(userId) {
 
 // ── loginWithCreds ────────────────────────────────────────────────────────────
 // Dhan has no login endpoint — the access token IS the bearer token.
-// We validate it exists and return it directly.
+// We validate it by calling /fundlimit. A 401/403 means the token is expired
+// or invalid — caller must prompt the user to regenerate it from the Dhan app.
 async function loginWithCreds({ clientId, accessToken }, localAddress = null) {
   if (!clientId || !accessToken) {
     throw new Error('Dhan credentials incomplete — client_id and access_token are required');
   }
-  // Validate by calling the user profile endpoint
   const res = await withIpFallback(null, localAddress, (addr) =>
     axios.get(`${DHAN_BASE}/fundlimit`, {
       headers: {
-        'access-token':   accessToken,
-        'Content-Type':   'application/json',
-        'Accept':         'application/json',
+        'access-token': accessToken,
+        'Content-Type': 'application/json',
+        'Accept':       'application/json',
       },
       timeout: 15_000,
       validateStatus: () => true,
@@ -114,7 +166,10 @@ async function loginWithCreds({ clientId, accessToken }, localAddress = null) {
     })
   );
   if (res.status === 401 || res.status === 403) {
-    throw new Error('Dhan access token is invalid or expired — please regenerate it from the Dhan app');
+    throw new Error(
+      'Dhan access token is invalid or expired — please open the Dhan app, ' +
+      'generate a new access token, and paste it in the broker setup screen'
+    );
   }
   return { accessToken, clientId };
 }
@@ -128,11 +183,21 @@ async function getSessionForUser(userId, creds) {
   }
 
   const localAddress = await getOutboundIp(userId);
-  const session = await withIpFallback(userId, localAddress, (addr) =>
-    loginWithCreds(creds, addr)
-  );
-  const effectiveAddr = await getOutboundIp(userId);
+  let session;
+  try {
+    session = await withIpFallback(userId, localAddress, (addr) =>
+      loginWithCreds(creds, addr)
+    );
+  } catch (err) {
+    // Token is invalid or expired — write to Firestore immediately so the
+    // Flutter app shows the amber reconnect card on next open.
+    if (/invalid or expired/i.test(err.message)) {
+      await _markExpiredInFirestore(userId);
+    }
+    throw err;
+  }
 
+  const effectiveAddr = await getOutboundIp(userId);
   _sessionCache.set(userId, {
     accessToken:  session.accessToken,
     clientId:     session.clientId,
@@ -141,7 +206,7 @@ async function getSessionForUser(userId, creds) {
     expiresAt:    Date.now() + SESSION_TTL_MS,
   });
 
-  console.log(`[Dhan] ✅ Session created for user ${userId} — client ${creds.clientId}` +
+  console.log(`[Dhan] ✅ Session validated for user ${userId} — client ${creds.clientId}` +
     (effectiveAddr ? ` outboundIp=${effectiveAddr}` : ''));
   return { accessToken: session.accessToken, clientId: session.clientId, localAddress: effectiveAddr };
 }
@@ -211,11 +276,20 @@ async function placeOrderForUser({
       `[Dhan] ❌ Order failed for user ${userId}: ` +
       `HTTP ${res.status} errorCode=${code} message=${msg}`
     );
-    // DH-911 = static IP not whitelisted — give a clear actionable message
+    // Token expired mid-session — invalidate cache and mark Firestore immediately
+    if (res.status === 401 || res.status === 403) {
+      invalidateSession(userId);
+      await _markExpiredInFirestore(userId);
+      throw new Error(
+        'Dhan access token expired — please open the Dhan app, ' +
+        'generate a new access token, and paste it in the broker setup screen'
+      );
+    }
+    // DH-911 = static IP not whitelisted
     if (code === 'DH-911') {
       throw new Error(
         `Dhan rejected the order: IP ${sess.localAddress || '(server default)'} is not whitelisted. ` +
-        `Please whitelist your server IP (103.147.160.74) in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
+        `Please whitelist your server IP in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
       );
     }
     throw new Error(`Dhan order rejected [${code}]: ${msg}`);
@@ -252,4 +326,4 @@ async function getOrderStatus(orderId, userId, creds) {
   };
 }
 
-module.exports = { loginWithCreds, getSessionForUser, invalidateSession, placeOrderForUser, getOrderStatus };
+module.exports = { loginWithCreds, getSessionForUser, invalidateSession, placeOrderForUser, getOrderStatus, midnightIst: _midnightIst };
