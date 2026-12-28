@@ -1062,8 +1062,7 @@ app.get('/oauth/login/alice_blue', async (req, res) => {
     const { app_code } = snap.data();
     if (!app_code) return res.status(400).json({ success: false, error: 'app_code not found — save credentials first' });
     const ab = require('./broker/aliceblue');
-    const redirectUri = `${config.server.publicUrl}/oauth/callback/alice_blue`;
-    const loginUrl = ab.buildLoginUrl({ appCode: app_code, uid, redirectUri });
+    const loginUrl = ab.buildLoginUrl({ appCode: app_code });
     res.json({ success: true, loginUrl });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1108,17 +1107,28 @@ app.post('/oauth/exchange/alice_blue', async (req, res) => {
   }
 });
 
-// Server-side callback (browser redirect from Alice Blue)
-// Alice Blue redirects to: /oauth/callback/alice_blue?authCode=...&userId=...&uid=...
+// Server-side callback (browser redirect from Alice Blue — not used in mobile flow)
+// Alice Blue redirects to the registered URL with: ?authCode=...&userId=...
+// (no uid in params — the mobile WebView flow uses POST /oauth/exchange/alice_blue instead)
 app.get('/oauth/callback/alice_blue', async (req, res) => {
-  const { authCode, userId, uid } = req.query;
-  if (!authCode || !userId || !uid) {
-    console.warn('[OAuth/AliceBlue] Callback missing required params:', req.query);
+  const { authCode, userId } = req.query;
+  if (!authCode || !userId) {
+    console.warn('[OAuth/AliceBlue] Callback missing authCode or userId:', req.query);
     return res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=missing_params`);
   }
   try {
-    const snap = await admin.firestore().collection('users').doc(uid).collection('broker_connections').doc('alice_blue').get();
-    if (!snap.exists) return res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=credentials_not_found`);
+    // Find the user's Firestore doc by client_id = userId (Alice Blue client code)
+    const db = admin.firestore();
+    const usersSnap = await db.collectionGroup('broker_connections')
+      .where('broker_id', '==', 'alice_blue')
+      .where('client_id', '==', userId)
+      .limit(1)
+      .get();
+    if (usersSnap.empty) {
+      console.warn(`[OAuth/AliceBlue] No doc found for client_id=${userId}`);
+      return res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=credentials_not_found`);
+    }
+    const snap = usersSnap.docs[0];
     const { api_secret } = snap.data();
     const ab = require('./broker/aliceblue');
     const { userSession, clientId } = await ab.exchangeToken({ authCode, userId, apiSecret: api_secret });
@@ -1131,8 +1141,8 @@ app.get('/oauth/callback/alice_blue', async (req, res) => {
       is_connected:     true,
       last_verified_at: admin.firestore.FieldValue.serverTimestamp(),
     });
-    console.log(`[OAuth/AliceBlue] ✅ Token saved for user ${uid} (client: ${clientId})`);
-    res.redirect(`${OAUTH_SUCCESS_URL}?broker=alice_blue&uid=${uid}`);
+    console.log(`[OAuth/AliceBlue] ✅ Token saved via browser callback for client ${clientId}`);
+    res.redirect(`${OAUTH_SUCCESS_URL}?broker=alice_blue`);
   } catch (err) {
     console.error('[OAuth/AliceBlue] Callback error:', err.message);
     res.redirect(`${config.server.publicUrl}/oauth/error?broker=alice_blue&reason=${encodeURIComponent(err.message)}`);
@@ -2028,6 +2038,63 @@ setInterval(async () => {
     console.error('[BrokerExpiry] Sweep failed:', err.message);
   }
 }, 60_000); // check every minute, acts only in the target window
+
+// ── Active-broker health ping — runs at 9:15 AM and 12:00 PM IST on weekdays ─
+// Checks every active (selected) broker's token expiry during trading hours.
+// Complements the 06:15 AM sweep by catching tokens that expire mid-session
+// (e.g. Dhan / AliceBlue tokens that last only until noon).
+// TOTP brokers (angel_one, upstox, mstock, kotak_neo, groww) auto-refresh —
+// they are skipped entirely.
+
+const OAUTH_BROKERS = new Set(['zerodha', 'fyers', 'shoonya', 'dhan', 'alice_blue']);
+let _lastHealthPingMinutes = -1;
+
+setInterval(async () => {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+  const istDay = nowIst.getUTCDay();
+  if (istDay === 0 || istDay === 6) return;
+  const totalMin = nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes();
+  // Ping at 9:15 AM IST (555 min) and 12:00 PM IST (720 min)
+  const isPingWindow = (totalMin === 555 || totalMin === 720);
+  if (!isPingWindow || totalMin === _lastHealthPingMinutes) return;
+  _lastHealthPingMinutes = totalMin;
+
+  console.log(`[HealthPing] Running active broker health check at ${totalMin === 555 ? '9:15 AM' : '12:00 PM'} IST...`);
+  try {
+    const db = admin.firestore();
+    const usersSnap = await db.collection('users')
+      .where('active_broker_id', '!=', null)
+      .select('active_broker_id')
+      .get();
+
+    let flagged = 0;
+    for (const userDoc of usersSnap.docs) {
+      const uid = userDoc.id;
+      const activeBrokerId = userDoc.data().active_broker_id;
+      if (!activeBrokerId || !OAUTH_BROKERS.has(activeBrokerId)) continue;
+
+      const brokerSnap = await db.collection('users').doc(uid)
+        .collection('broker_connections').doc(activeBrokerId).get();
+      if (!brokerSnap.exists) continue;
+      const b = brokerSnap.data();
+      if (!b.is_connected) continue; // already marked disconnected
+      const expiresAt = b.token_expires_at ?? 0;
+      if (expiresAt > Date.now()) continue; // still valid
+
+      await brokerSnap.ref.update({
+        is_connected:        false,
+        disconnected_reason: 'token_expired',
+        disconnected_at:     admin.firestore.FieldValue.serverTimestamp(),
+      });
+      flagged++;
+      console.log(`[HealthPing] Flagged ${activeBrokerId} expired for user ${uid}`);
+    }
+    console.log(`[HealthPing] Done — ${flagged} active broker(s) flagged as expired.`);
+  } catch (err) {
+    console.error('[HealthPing] Failed:', err.message);
+  }
+}, 60_000);
 
 // ── Broker connection ─────────────────────────────────────────────────────────
 

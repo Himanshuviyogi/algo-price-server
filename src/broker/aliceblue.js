@@ -37,11 +37,15 @@ function _sha256(str) {
 }
 
 // ── buildLoginUrl ─────────────────────────────────────────────────────────────
-function buildLoginUrl({ appCode, uid, redirectUri }) {
+// Alice Blue's login URL only takes ?appcode= — it does NOT support a
+// redirect_uri override. The redirect URL is fixed at registration time in
+// the developer portal. Must be registered as:
+//   http://localhost/oauth/callback/alice_blue
+// The uid is recovered in the WebView callback from widget.uid (passed when
+// opening the WebView), not from Alice Blue's redirect params.
+function buildLoginUrl({ appCode }) {
   if (!appCode) throw new Error('appCode is required to build Alice Blue login URL');
-  const redirect = new URL(redirectUri);
-  redirect.searchParams.set('uid', uid);
-  return `${ANT_LOGIN}/?appcode=${encodeURIComponent(appCode)}&redirect_uri=${encodeURIComponent(redirect.toString())}`;
+  return `${ANT_LOGIN}/?appcode=${encodeURIComponent(appCode)}`;
 }
 
 // ── exchangeToken ─────────────────────────────────────────────────────────────
