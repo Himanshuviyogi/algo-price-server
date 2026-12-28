@@ -683,16 +683,33 @@ async function placeOrder({
       const { adapter, buildCreds } = _thirdPartyBrokers[brokerId];
       const creds = buildCreds(brokerData);
 
+      // Alice Blue's new A3 API requires instrumentId (numeric scrip token).
+      // Resolve it from the scrip master the same way Angel One does.
+      let resolvedInstrumentId = null;
+      if (brokerId === 'alice_blue') {
+        const tokenResult = await findToken(symbol.toUpperCase(), exchange.toUpperCase());
+        if (!tokenResult) {
+          const tokenErr = `Alice Blue order failed: no instrument token found for ${symbol} on ${exchange}. ` +
+            'Ensure the symbol is in the ScripMaster.';
+          await orderRef.update({ status: 'rejected', rejection_reason: tokenErr, updated_at: admin.firestore.Timestamp.fromDate(new Date()) });
+          throw new Error(tokenErr);
+        }
+        resolvedInstrumentId = tokenResult.token;
+        console.log(`[OrderExecutor] Alice Blue instrumentId resolved: ${symbol} → ${resolvedInstrumentId}`);
+      }
+
       const result = await adapter.placeOrderForUser({
         userId, creds,
-        symbol:      symbol.toUpperCase(),
-        action:      action.toUpperCase(),
-        orderType:   orderType.toUpperCase(),
+        symbol:       symbol.toUpperCase(),
+        exchange:     exchange.toUpperCase(),
+        action:       action.toUpperCase(),
+        orderType:    orderType.toUpperCase(),
         quantity,
-        price:       Number(price ?? 0),
+        price:        Number(price ?? 0),
         triggerPrice: Number(triggerPrice ?? 0),
         productType,
         validity,
+        ...(resolvedInstrumentId !== null && { instrumentId: resolvedInstrumentId }),
       });
 
       await orderRef.update({
