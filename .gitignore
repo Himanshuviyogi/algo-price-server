@@ -24,5 +24,5 @@ Thumbs.db
 .idea/
 .vscode/
 
-# ── Admin panel build (built on server, not committed) ────────────────────────
-admin-dist/
+# admin-dist is intentionally committed — it is the built admin panel
+# served by the price server at /admin. Build with: ./deploy.sh from project root.
