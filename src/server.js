@@ -1968,6 +1968,61 @@ setInterval(async () => {
   }
 }, 60_000); // runs every minute, acts only in the target window
 
+// ── _sendBrokerExpiredNotification ────────────────────────────────────────────
+// Reads the user's algo_fcm_token from Firestore and sends a push notification
+// telling them their broker session expired and they need to reconnect.
+// The notification data payload carries type=broker_expired and brokerId so
+// the Flutter app can deep-link directly to the broker setup screen for that
+// specific broker.
+const BROKER_DISPLAY_NAMES = {
+  zerodha:   'Zerodha',
+  fyers:     'Fyers',
+  shoonya:   'Shoonya',
+  dhan:      'Dhan',
+  alice_blue:'Alice Blue',
+};
+
+async function _sendBrokerExpiredNotification(uid, brokerId) {
+  const db       = admin.firestore();
+  const userSnap = await db.collection('users').doc(uid).get();
+  if (!userSnap.exists) return;
+
+  const fcmToken = userSnap.data().algo_fcm_token;
+  if (!fcmToken) return; // user has no registered device
+
+  const brokerName = BROKER_DISPLAY_NAMES[brokerId] ?? brokerId;
+
+  await admin.messaging().send({
+    token: fcmToken,
+    notification: {
+      title: `${brokerName} session expired`,
+      body:  'Reconnect your broker to keep trading. Tap to fix it now.',
+    },
+    data: {
+      type:     'broker_expired',
+      brokerId: brokerId,
+    },
+    android: {
+      priority: 'high',
+      notification: {
+        channelId:  'broker_session_v1',
+        color:      '#D97706',
+        clickAction:'FLUTTER_NOTIFICATION_CLICK',
+      },
+    },
+    apns: {
+      payload: {
+        aps: {
+          sound:            'default',
+          'interruption-level': 'time-sensitive',
+        },
+      },
+    },
+  });
+
+  console.log(`[BrokerExpiry] Push sent → ${uid} (${brokerName})`);
+}
+
 // ── Broker token expiry sweep — runs at 06:15 AM IST (00:45 UTC) Mon–Fri ─────
 // All OAuth/manual brokers (Zerodha, Fyers, Shoonya, Dhan, AliceBlue) have
 // tokens that expire overnight.  This sweep marks them is_connected:false in
@@ -2003,6 +2058,9 @@ setInterval(async () => {
     const snap = await db.collectionGroup('broker_connections').get();
 
     const batch = db.batch();
+    // Collect { uid, brokerId } pairs that need a push notification — sent
+    // after the batch commits so we don't fire for already-expired connections.
+    const toNotify = [];
     let flagged = 0;
 
     for (const doc of snap.docs) {
@@ -2016,21 +2074,29 @@ setInterval(async () => {
       if (!expiresAt || expiresAt > Date.now()) continue; // not expired yet
 
       batch.update(doc.ref, {
-        is_connected:   false,
+        is_connected:        false,
         disconnected_reason: 'token_expired',
         disconnected_at:     admin.firestore.FieldValue.serverTimestamp(),
       });
       flagged++;
 
-      // Derive the userId for logging (path: users/{uid}/broker_connections/{brokerId})
+      // Derive the userId (path: users/{uid}/broker_connections/{brokerId})
       const pathParts = doc.ref.path.split('/');
       const uid = pathParts[1] ?? 'unknown';
       console.log(`[BrokerExpiry] Marked ${brokerId} expired for user ${uid}`);
+      toNotify.push({ uid, brokerId });
     }
 
     if (flagged > 0) {
       await batch.commit();
       console.log(`[BrokerExpiry] Flagged ${flagged} expired broker connection(s) as disconnected.`);
+      // Send a push notification to each affected user so they can reconnect
+      // before they open the app and find orders blocked.
+      for (const { uid, brokerId } of toNotify) {
+        await _sendBrokerExpiredNotification(uid, brokerId).catch(err =>
+          console.error(`[BrokerExpiry] Push failed for ${uid}/${brokerId}:`, err.message)
+        );
+      }
     } else {
       console.log('[BrokerExpiry] No expired broker connections found.');
     }
@@ -2089,6 +2155,9 @@ setInterval(async () => {
       });
       flagged++;
       console.log(`[HealthPing] Flagged ${activeBrokerId} expired for user ${uid}`);
+      await _sendBrokerExpiredNotification(uid, activeBrokerId).catch(err =>
+        console.error(`[HealthPing] Push failed for ${uid}/${activeBrokerId}:`, err.message)
+      );
     }
     console.log(`[HealthPing] Done — ${flagged} active broker(s) flagged as expired.`);
   } catch (err) {
