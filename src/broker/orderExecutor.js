@@ -312,8 +312,10 @@ async function _getSessionForUser(userId, brokerData = null) {
   }
 
   // Resolve proxy agent and egress IP for this user
-  const agent    = getProxyAgent(userId, brokerData);
-  const egressIp = getEgressIp(userId, brokerData);
+  const [agent, egressIp] = await Promise.all([
+    getProxyAgent(userId, brokerData),
+    getEgressIp(userId, brokerData),
+  ]);
 
   const session = await withProxyFallback(userId, agent, (ag) =>
     _loginUser(creds, ag, egressIp)
