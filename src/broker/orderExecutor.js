@@ -430,6 +430,29 @@ async function _requestForUser(userId, method, path, data = null) {
     return _handleResponse(res);
   } catch (err) {
     if (err.response?.status === 401 || err.response?.status === 403) {
+      if (err.response?.status === 403) {
+        // Try re-login once — if still 403 it's an IP whitelist block, not a stale token
+        try {
+          _invalidateSession(userId);
+          session = await _getSessionForUser(userId);
+          const retryRes = await withProxyFallback(userId, session.agent, (ag) =>
+            axios({ ..._makeOpts(session), ...(ag && { httpsAgent: ag }) })
+          );
+          if (retryRes.data?.status === false) {
+            throw new Error(`Angel One error after retry: ${retryRes.data?.message}`);
+          }
+          return retryRes.data;
+        } catch (retryErr) {
+          if (retryErr.response?.status === 403) {
+            const egressIp = session?.egressIp ?? 'unknown';
+            throw new Error(
+              `Angel One blocked the request: your server IP (${egressIp}) is not whitelisted. ` +
+              `Go to Angel One app → My Profile → API → edit your API key → add IP ${egressIp} to the whitelist, then retry.`
+            );
+          }
+          throw retryErr;
+        }
+      }
       console.warn(`[OrderExecutor] HTTP ${err.response.status} for user ${userId} — refreshing session...`);
       _invalidateSession(userId);
       session = await _getSessionForUser(userId);
@@ -814,6 +837,13 @@ async function placeOrder({
           _invalidateSession(userId);
           placeSession = await _getSessionForUser(userId, brokerData);
           continue;
+        }
+        if (err.response?.status === 403) {
+          const egressIp = placeSession?.egressIp ?? 'unknown';
+          throw new Error(
+            `Order blocked by Angel One: your server IP (${egressIp}) is not whitelisted. ` +
+            `Go to Angel One app → My Profile → API → edit your API key → add IP ${egressIp} to the whitelist, then retry.`
+          );
         }
         throw err;
       }
