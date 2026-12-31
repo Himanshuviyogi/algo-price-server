@@ -51,7 +51,7 @@ async function cmdCheck() {
   console.log('\n📡  Checking server outbound IP...\n');
   sep();
   try {
-    const res = await axios.get('https://api.ipify.org?format=json', { timeout: 8000 });
+    const res = await axios.get('https://api64.ipify.org?format=json', { timeout: 8000 });
     ok(`Server outbound IP: ${res.data.ip}`);
     info(`Whitelist this IP at Angel One if you trade from this server directly.`);
   } catch (e) {
@@ -112,7 +112,7 @@ async function cmdTestProxy(proxyUrl, expectedIp) {
       ? new SocksProxyAgent(proxyUrl)
       : new HttpsProxyAgent(proxyUrl);
 
-    const res = await axios.get('https://api.ipify.org?format=json', {
+    const res = await axios.get('https://api64.ipify.org?format=json', {
       httpsAgent: agent,
       timeout: 10000,
     });
@@ -149,6 +149,12 @@ async function cmdAdd() {
     return;
   }
 
+  const isValidIp = (s) => /^(\d{1,3}\.){3}\d{1,3}$/.test(s) || s.includes(':');
+  if (!isValidIp(ip)) {
+    err(`Invalid IP address: ${ip}`);
+    return;
+  }
+
   // Check duplicate
   const existing = await db.collection('ip_pool').where('ip', '==', ip).get();
   if (!existing.empty) {
@@ -163,7 +169,7 @@ async function cmdAdd() {
     const agent = proxyUrl.startsWith('socks')
       ? new SocksProxyAgent(proxyUrl)
       : new HttpsProxyAgent(proxyUrl);
-    const res = await axios.get('https://api.ipify.org?format=json', { httpsAgent: agent, timeout: 10000 });
+    const res = await axios.get('https://api64.ipify.org?format=json', { httpsAgent: agent, timeout: 10000 });
     const seen = res.data.ip;
     if (seen !== ip) {
       console.log(`  ⚠️   Proxy works but egress IP is ${seen}, not ${ip}.`);
@@ -335,7 +341,7 @@ async function cmdUser(uidArg) {
       const agent = proxyUrl.startsWith('socks')
         ? new SocksProxyAgent(proxyUrl)
         : new HttpsProxyAgent(proxyUrl);
-      const res = await axios.get('https://api.ipify.org?format=json', { httpsAgent: agent, timeout: 10000 });
+      const res = await axios.get('https://api64.ipify.org?format=json', { httpsAgent: agent, timeout: 10000 });
       ok(`Proxy live — broker sees IP: ${res.data.ip}`);
     } catch (e) {
       err(`Proxy test failed: ${e.message}`);
