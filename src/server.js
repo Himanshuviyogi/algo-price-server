@@ -199,7 +199,7 @@ app.post('/reload-symbols', requireAuth('admin'), async (req, res) => {
 // Called by the admin panel immediately after assigning or changing a user's IP.
 // Clears ipRouter's _userCache and orderExecutor's _sessionCache for that user
 // so the next order uses the new proxy without waiting for the 5-min TTL.
-app.post('/admin/invalidate-user-cache', serviceAuth, async (req, res) => {
+app.post('/admin/invalidate-user-cache', requireAuth('admin'), async (req, res) => {
   const { userId } = req.body ?? {};
   if (!userId || typeof userId !== 'string') {
     return res.status(400).json({ success: false, error: 'userId required' });
