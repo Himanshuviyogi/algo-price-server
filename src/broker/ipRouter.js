@@ -196,29 +196,40 @@ async function getEgressIp(userId, brokerData) {
  * @param {Function}     fn      — async (agent: object|null) => axiosResponse
  */
 async function withProxyFallback(userId, agent, fn) {
+  let res;
   try {
-    return await fn(agent);
+    res = await fn(agent);
   } catch (err) {
-    // Proxy connection errors: ECONNREFUSED, ECONNRESET, ETIMEDOUT,
-    // 407 Proxy Auth Required, etc.
+    // Network-level proxy errors
     const isProxyErr =
       err.code === 'ECONNREFUSED' ||
       err.code === 'ECONNRESET'   ||
       err.code === 'ETIMEDOUT'    ||
       err.code === 'EADDRNOTAVAIL'||
-      err.response?.status === 407;
+      err.response?.status === 407 ||
+      err.response?.status === 502 ||
+      err.response?.status === 503;
 
     if (agent && isProxyErr) {
       console.error(
-        `[IpRouter] ⚠️  Proxy unreachable for user ${userId} (${err.code ?? err.response?.status}) — ` +
-        `falling back to direct connection. Order will proceed on server default IP.`
+        `[IpRouter] ⚠️  Proxy error for user ${userId} (${err.code ?? err.response?.status}) — ` +
+        `falling back to direct connection.`
       );
-      // Retry without proxy — direct connection
       return await fn(null);
     }
-
     throw err;
   }
+
+  // HTTP-level proxy rejection — proxy returns 502/407 without throwing
+  if (agent && res?.status && (res.status === 502 || res.status === 407 || res.status === 503)) {
+    console.error(
+      `[IpRouter] ⚠️  Proxy returned HTTP ${res.status} for user ${userId} — ` +
+      `falling back to direct connection.`
+    );
+    return await fn(null);
+  }
+
+  return res;
 }
 
 /**
