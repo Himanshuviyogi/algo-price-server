@@ -195,6 +195,28 @@ app.post('/reload-symbols', requireAuth('admin'), async (req, res) => {
   }
 });
 
+// ── Admin: invalidate per-user proxy + session cache ──────────────────────────
+// Called by the admin panel immediately after assigning or changing a user's IP.
+// Clears ipRouter's _userCache and orderExecutor's _sessionCache for that user
+// so the next order uses the new proxy without waiting for the 5-min TTL.
+app.post('/admin/invalidate-user-cache', serviceAuth, async (req, res) => {
+  const { userId } = req.body ?? {};
+  if (!userId || typeof userId !== 'string') {
+    return res.status(400).json({ success: false, error: 'userId required' });
+  }
+  try {
+    const { invalidateIpCache }   = require('./broker/ipRouter');
+    const { invalidateSession }   = require('./broker/orderExecutor');
+    invalidateIpCache(userId);
+    invalidateSession(userId);
+    console.log(`[Admin] 🔄 Cache invalidated for user ${userId}`);
+    res.json({ success: true, userId });
+  } catch (err) {
+    console.error('[Admin] invalidate-user-cache error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // Search instruments from Angel One ScripMaster
 // GET /search-instruments?q=NIFTY&exchange=NFO&type=OPTIDX
 app.get('/search-instruments', async (req, res) => {

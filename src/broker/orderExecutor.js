@@ -281,16 +281,16 @@ async function _isAngelOneUser(userId) {
 // Credential fingerprint — detects broker credential swaps (different client
 // id, changed MPIN/TOTP, or a newly added per-user API key) so a cached
 // session is never reused for credentials the user has since replaced.
-const _credsFingerprint = (c) => crypto
-  .createHash('sha256')
-  .update(`${c.clientId}|${c.pin}|${c.totpSecret}|${c.apiKey}`)
-  .digest('hex')
-  .slice(0, 16);
+const _credsFingerprint = (c, proxyAgent = null) => {
+  const proxyKey = proxyAgent ? (proxyAgent.proxy?.href ?? 'proxy') : 'direct';
+  return crypto
+    .createHash('sha256')
+    .update(`${c.clientId}|${c.pin}|${c.totpSecret}|${c.apiKey}|${proxyKey}`)
+    .digest('hex')
+    .slice(0, 16);
+};
 
 async function _getSessionForUser(userId, brokerData = null) {
-  // Always resolve credentials first — Firestore read per placement is cheap
-  // and guarantees an updated broker doc (new account / rotated pin) takes
-  // effect on the very next order instead of after the 3h TTL.
   const creds = await _getUserCredentials(userId);
   if (!creds) {
     throw new Error(
@@ -298,7 +298,15 @@ async function _getSessionForUser(userId, brokerData = null) {
       `Please connect your Angel One account in the app.`
     );
   }
-  const fp = _credsFingerprint(creds);
+
+  // Resolve proxy FIRST — before fingerprint so IP changes bust the session cache
+  const [agent, egressIp] = await Promise.all([
+    getProxyAgent(userId, brokerData),
+    getEgressIp(userId, brokerData),
+  ]);
+
+  // Include proxy in fingerprint — assigning a new IP busts the cached session
+  const fp = _credsFingerprint(creds, agent);
 
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
@@ -310,12 +318,6 @@ async function _getSessionForUser(userId, brokerData = null) {
       egressIp:   cached.egressIp ?? null,
     };
   }
-
-  // Resolve proxy agent and egress IP for this user
-  const [agent, egressIp] = await Promise.all([
-    getProxyAgent(userId, brokerData),
-    getEgressIp(userId, brokerData),
-  ]);
 
   const session = await withProxyFallback(userId, agent, (ag) =>
     _loginUser(creds, ag, egressIp)
@@ -1232,4 +1234,5 @@ module.exports = {
   getOrderStatus,
   syncOrderBook,
   invalidatePaperTradingCache,
+  invalidateSession: _invalidateSession,
 };
