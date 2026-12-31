@@ -39,7 +39,19 @@ const { getProxyAgent, getEgressIp, withProxyFallback, getOutboundIp, withIpFall
 
 // ── Base URL ──────────────────────────────────────────────────────────────────
 
-const ANGEL_BASE = 'https://apiconnect.angelone.in';
+const ANGEL_BASE_V1 = 'https://apiconnect.angelone.in';
+const ANGEL_BASE_V2 = 'https://apiconnect-v2.angelone.in';
+
+/**
+ * Pick the correct Angel One base URL for a user.
+ * - Users with an IPv6 proxy → v2 endpoint (supports IPv6, beta but confirmed working)
+ * - Everyone else → v1 endpoint (IPv4 only)
+ */
+function _angelBase(egressIp) {
+  // IPv6 addresses contain colons
+  if (egressIp && egressIp.includes(':')) return ANGEL_BASE_V2;
+  return ANGEL_BASE_V1;
+}
 
 // ── Per-user session cache ────────────────────────────────────────────────────
 // { [userId]: { authToken, apiKey, expiresAt } }
@@ -225,7 +237,7 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }, httpsAgent = nu
   const ip = egressIp || '127.0.0.1';
 
   const res = await axios.post(
-    `${ANGEL_BASE}/rest/auth/angelbroking/user/v1/loginByPassword`,
+    `${_angelBase(egressIp)}/rest/auth/angelbroking/user/v1/loginByPassword`,
     {
       clientcode: clientId,
       password:   pin,
@@ -388,7 +400,7 @@ async function _requestForUser(userId, method, path, data = null) {
   const _makeOpts = (s) => {
     const opts = {
       method,
-      url:     `${ANGEL_BASE}${path}`,
+      url:     `${_angelBase(s.egressIp)}${path}`,
       headers: _buildHeaders(s.authToken, s.apiKey, s.egressIp),
       timeout: 15_000,
       ...(s.agent && { httpsAgent: s.agent }),
@@ -816,7 +828,7 @@ async function placeOrder({
     const _placeOnce = (sess) => withProxyFallback(userId, sess.agent, (ag) =>
       axios({
         method:  'POST',
-        url:     `${ANGEL_BASE}/rest/secure/angelbroking/order/v1/placeOrder`,
+        url:     `${_angelBase(sess.egressIp)}/rest/secure/angelbroking/order/v1/placeOrder`,
         headers: _buildHeaders(sess.authToken, sess.apiKey, sess.egressIp),
         timeout: 15_000,
         data:    payload,
