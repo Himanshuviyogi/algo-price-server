@@ -1,133 +1,254 @@
 /**
  * ipRouter.js
- * ───────────
- * Shared helper that resolves the outbound IP address to use for a given
- * user's broker API calls.
+ * ───────────────────────────────────────────────────────────────────────────
+ * Resolves the outbound proxy agent for a given user's broker API calls.
  *
- * Returns the IP string stored in users/{uid}.assigned_ip, or null when:
- *   - the user has no assigned IP yet
- *   - the Firestore read fails for any reason
+ * HOW IT WORKS (Proxy-based approach — works on Windows & Linux)
+ * ──────────────────────────────────────────────────────────────
+ * Instead of binding a local IP to the network interface (Linux-only
+ * `localAddress`), we route each user's broker HTTP calls through a
+ * dedicated proxy endpoint. The broker sees the proxy's IP as the caller —
+ * that is the IP the user whitelists in their broker developer console.
  *
- * Callers pass the returned value as axios `localAddress`. When it is null
- * or undefined, axios does not set localAddress at all and the OS picks the
- * default outbound interface — identical to the existing behaviour.
+ * Proxy config is resolved in this priority order:
+ *   1. Per-user proxy stored in Firestore:
+ *        users/{uid}/broker_connections/{brokerId}
+ *          proxy_host, proxy_port, proxy_username, proxy_password,
+ *          proxy_protocol (optional, default: 'http')
+ *          proxy_ip       (the egress IP shown to the broker — used in headers)
  *
- * Cache: 5 minutes per userId so repeated order placements in the same
- * session don't each hit Firestore. The cache is invalidated automatically
- * when the TTL expires, or manually via invalidateIpCache(userId).
+ *   2. Platform-level default proxy from .env:
+ *        PROXY_HOST, PROXY_PORT, PROXY_USERNAME, PROXY_PASSWORD,
+ *        PROXY_PROTOCOL, PROXY_IP
  *
- * EADDRNOTAVAIL handling:
- *   withIpFallback(userId, fn) wraps any axios call. If the OS rejects the
- *   bind because the IP isn't configured on the interface yet, it logs a
- *   clear warning, marks the IP as unavailable for 1 minute, and retries
- *   the call without localAddress so the order still goes through on the
- *   server's default IP. No order is ever lost because of a missing VPS
- *   interface.
+ *   3. Direct connection (no proxy) — identical to the existing behaviour
+ *
+ * Cache: 5 minutes per userId to avoid Firestore reads on every order.
+ *
+ * withProxyFallback():
+ *   Wraps any axios call. If the proxy is unreachable it logs a clear
+ *   warning and retries directly so no order is ever lost due to a
+ *   proxy outage.
+ *
+ * Usage in orderExecutor / upstox:
+ *   const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
+ *
+ *   const agent    = await getProxyAgent(userId, brokerData);
+ *   const egressIp = await getEgressIp(userId, brokerData);
+ *
+ *   const res = await withProxyFallback(userId, agent, (ag) =>
+ *     axios.post(url, body, {
+ *       httpsAgent: ag,
+ *       headers: _buildHeaders(token, apiKey, egressIp),
+ *     })
+ *   );
  */
 
+const { HttpsProxyAgent } = require('https-proxy-agent');
+const { SocksProxyAgent } = require('socks-proxy-agent');
 const admin = require('firebase-admin');
 
-// ── In-memory cache ───────────────────────────────────────────────────────────
-// { [userId]: { ip: string | null, expiresAt: number } }
+// ── Cache ─────────────────────────────────────────────────────────────────────
 
-const _cache = new Map();
-const CACHE_TTL_MS       = 5 * 60 * 1000;  // 5 minutes — normal TTL
-const UNAVAIL_TTL_MS     = 1 * 60 * 1000;  // 1 minute  — after EADDRNOTAVAIL
+const _cache      = new Map(); // userId → { agent, egressIp, expiresAt }
+const CACHE_TTL   = 5 * 60 * 1000; // 5 minutes
 
-// ── getOutboundIp ─────────────────────────────────────────────────────────────
+// User doc proxy cache (separate — avoids Firestore read per order)
+const _userCache  = new Map(); // userId → { data, expiresAt }
+const USER_TTL    = 5 * 60 * 1000;
 
-/**
- * Resolve the outbound IP for a user.
- *
- * @param {string} userId  — Firebase UID
- * @returns {Promise<string|null>}  IP string like "1.2.3.5", or null
- */
-async function getOutboundIp(userId) {
+async function _getUserProxyData(userId) {
   if (!userId || userId === '__owner_test__') return null;
-
-  const cached = _cache.get(userId);
-  if (cached && Date.now() < cached.expiresAt) {
-    return cached.ip;
-  }
-
+  const cached = _userCache.get(userId);
+  if (cached && Date.now() < cached.expiresAt) return cached.data;
   try {
-    const snap = await admin.firestore()
-      .collection('users')
-      .doc(userId)
-      .get();
-
-    const ip = snap.data()?.assigned_ip ?? null;
-
-    _cache.set(userId, { ip, expiresAt: Date.now() + CACHE_TTL_MS });
-
-    if (ip) {
-      console.log(`[IpRouter] User ${userId} → outbound IP: ${ip}`);
-    }
-
-    return ip;
-  } catch (err) {
-    // Non-fatal — fall back to server default IP silently
-    console.warn(`[IpRouter] Could not read assigned_ip for ${userId}: ${err.message} — using server default`);
+    const snap = await admin.firestore().collection('users').doc(userId).get();
+    const data = snap.exists ? snap.data() : null;
+    _userCache.set(userId, { data, expiresAt: Date.now() + USER_TTL });
+    return data;
+  } catch {
     return null;
   }
 }
 
-// ── withIpFallback ────────────────────────────────────────────────────────────
+// ── Platform defaults from .env ───────────────────────────────────────────────
+
+function _platformDefaults() {
+  const host     = process.env.PROXY_HOST;
+  const port     = process.env.PROXY_PORT;
+  const user     = process.env.PROXY_USERNAME;
+  const pass     = process.env.PROXY_PASSWORD;
+  const protocol = (process.env.PROXY_PROTOCOL || 'http').toLowerCase();
+  const ip       = process.env.PROXY_IP || host || null;
+
+  if (!host || !port) return null;
+  return { host, port, user, pass, protocol, ip };
+}
+
+// ── Build proxy URL & agent ───────────────────────────────────────────────────
+
+function _buildProxyUrl({ host, port, user, pass, protocol }) {
+  const enc = encodeURIComponent;
+  if (user && pass) {
+    return `${protocol}://${enc(user)}:${enc(pass)}@${host}:${port}`;
+  }
+  return `${protocol}://${host}:${port}`;
+}
+
+const _agentCache = new Map(); // proxyUrl → agent instance
+
+function _getAgent(proxyUrl) {
+  if (!proxyUrl) return null;
+  if (_agentCache.has(proxyUrl)) return _agentCache.get(proxyUrl);
+
+  const agent = proxyUrl.startsWith('socks')
+    ? new SocksProxyAgent(proxyUrl)
+    : new HttpsProxyAgent(proxyUrl);
+
+  _agentCache.set(proxyUrl, agent);
+  const safe = proxyUrl.replace(/:([^:@]+)@/, ':***@');
+  console.log(`[IpRouter] 🔀 Proxy agent created: ${safe}`);
+  return agent;
+}
+
+// ── Resolve proxy config for a user ──────────────────────────────────────────
+// Priority:
+//   1. Proxy fields on the user's Firestore doc (written by admin when assigning IP)
+//   2. Per-user proxy on the broker doc (proxy_host etc.)
+//   3. Platform default from .env
+
+function _resolveConfig(brokerData, userData = null) {
+  // 1. User-level proxy (written by AssignDrawer in admin panel)
+  const uHost = userData?.proxy_host
+  const uPort = userData?.proxy_port
+  if (uHost && uPort) {
+    return {
+      host:     uHost,
+      port:     uPort,
+      user:     userData.proxy_username || null,
+      pass:     userData.proxy_password || null,
+      protocol: (userData.proxy_protocol || 'http').toLowerCase(),
+      ip:       userData.proxy_ip || uHost,
+    }
+  }
+
+  // 2. Broker-doc-level proxy
+  const host = brokerData?.proxy_host
+  const port = brokerData?.proxy_port
+  if (host && port) {
+    return {
+      host,
+      port,
+      user:     brokerData.proxy_username || null,
+      pass:     brokerData.proxy_password || null,
+      protocol: (brokerData.proxy_protocol || 'http').toLowerCase(),
+      ip:       brokerData.proxy_ip || host,
+    }
+  }
+
+  // 3. Platform default
+  return _platformDefaults()
+}
+
+// ── Public API ────────────────────────────────────────────────────────────────
 
 /**
- * Execute an axios call that may use a specific outbound IP, with automatic
- * fallback to the server's default IP if the OS rejects the bind.
+ * Returns an https/socks agent for the user's proxy, or null for direct.
+ */
+async function getProxyAgent(userId, brokerData) {
+  if (!userId || userId === '__owner_test__') {
+    const def = _platformDefaults();
+    if (!def) return null;
+    return _getAgent(_buildProxyUrl(def));
+  }
+  const userData = await _getUserProxyData(userId);
+  const config = _resolveConfig(brokerData, userData);
+  if (!config) return null;
+  return _getAgent(_buildProxyUrl(config));
+}
+
+/**
+ * Returns the visible egress IP for this user's proxy.
+ * This is what the user whitelists at their broker.
+ */
+async function getEgressIp(userId, brokerData) {
+  if (!userId || userId === '__owner_test__') {
+    return _platformDefaults()?.ip ?? process.env.SERVER_IP ?? null;
+  }
+  const userData = await _getUserProxyData(userId);
+  const config = _resolveConfig(brokerData, userData);
+  return config?.ip ?? process.env.SERVER_IP ?? null;
+}
+
+// ── withProxyFallback ─────────────────────────────────────────────────────────
+
+/**
+ * Execute an axios call through the proxy with automatic fallback to direct
+ * if the proxy is unreachable. No order is ever lost due to a proxy outage.
  *
  * Usage:
- *   const res = await withIpFallback(userId, assignedIp, (localAddr) =>
- *     axios.post(url, body, { ...opts, ...(localAddr && { localAddress: localAddr }) })
+ *   const res = await withProxyFallback(userId, agent, (ag) =>
+ *     axios.post(url, body, { httpsAgent: ag, ... })
  *   );
  *
- * @param {string}          userId      — Firebase UID (for logging)
- * @param {string|null}     assignedIp  — IP from getOutboundIp(), or null
- * @param {Function}        fn          — async (localAddress: string|null) => axiosResponse
- * @returns {Promise<*>}    The axios response from fn
+ * @param {string}       userId  — for logging only
+ * @param {object|null}  agent   — from getProxyAgent()
+ * @param {Function}     fn      — async (agent: object|null) => axiosResponse
  */
-async function withIpFallback(userId, assignedIp, fn) {
+async function withProxyFallback(userId, agent, fn) {
   try {
-    return await fn(assignedIp);
+    return await fn(agent);
   } catch (err) {
-    // EADDRNOTAVAIL  — IP not configured on the network interface
-    // EADDRNOTAVAIL is the Node.js / POSIX code; some systems emit EINVAL
-    const isBindErr = err.code === 'EADDRNOTAVAIL' || err.code === 'EINVAL';
+    // Proxy connection errors: ECONNREFUSED, ECONNRESET, ETIMEDOUT,
+    // 407 Proxy Auth Required, etc.
+    const isProxyErr =
+      err.code === 'ECONNREFUSED' ||
+      err.code === 'ECONNRESET'   ||
+      err.code === 'ETIMEDOUT'    ||
+      err.code === 'EADDRNOTAVAIL'||
+      err.response?.status === 407;
 
-    if (assignedIp && isBindErr) {
+    if (agent && isProxyErr) {
       console.error(
-        `[IpRouter] ⚠️  EADDRNOTAVAIL for ${assignedIp} (user ${userId}) — ` +
-        `IP not configured on this VPS interface. ` +
-        `Falling back to server default IP for this call. ` +
-        `Add the IP with: ip addr add ${assignedIp}/24 dev eth0`
+        `[IpRouter] ⚠️  Proxy unreachable for user ${userId} (${err.code ?? err.response?.status}) — ` +
+        `falling back to direct connection. Order will proceed on server default IP.`
       );
-
-      // Short-circuit the cache for this user so we don't keep retrying the
-      // broken IP on every order. After 1 minute we re-check Firestore in
-      // case the interface was brought up in the meantime.
-      _cache.set(userId, { ip: null, expiresAt: Date.now() + UNAVAIL_TTL_MS });
-
-      // Retry without localAddress — uses the server's default outbound IP
+      // Retry without proxy — direct connection
       return await fn(null);
     }
 
-    // Any other error — rethrow unchanged so caller's existing handling applies
     throw err;
   }
 }
 
-// ── invalidateIpCache ─────────────────────────────────────────────────────────
-
 /**
- * Force the next getOutboundIp call to re-read Firestore.
- * Call this after admin assigns or revokes a user's IP.
- *
- * @param {string} userId
+ * Legacy compat: getOutboundIp() was used by old code that passed localAddress
+ * to axios. It now returns null always since we use proxy agents instead.
+ * @deprecated Use getProxyAgent() + getEgressIp() instead.
  */
-function invalidateIpCache(userId) {
-  _cache.delete(userId);
+async function getOutboundIp() {
+  return null;
 }
 
-module.exports = { getOutboundIp, withIpFallback, invalidateIpCache };
+/**
+ * Legacy compat: withIpFallback() now delegates to withProxyFallback().
+ * @deprecated Use withProxyFallback() directly.
+ */
+async function withIpFallback(userId, _ignoredAddr, fn) {
+  return withProxyFallback(userId, null, fn);
+}
+
+function invalidateIpCache(userId) {
+  _cache.delete(userId);
+  _userCache.delete(userId);
+}
+
+module.exports = {
+  getProxyAgent,
+  getEgressIp,
+  withProxyFallback,
+  // legacy exports kept so existing orderExecutor.js calls don't break
+  getOutboundIp,
+  withIpFallback,
+  invalidateIpCache,
+};

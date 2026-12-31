@@ -21,6 +21,7 @@ const axios     = require('axios');
 const crypto    = require('crypto');
 const zlib      = require('zlib');
 const speakeasy = require('speakeasy');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 const { getOutboundIp, withIpFallback } = require('./ipRouter');
 
 const UPSTOX_BASE   = 'https://api.upstox.com';
@@ -55,7 +56,7 @@ function _msUntilNextTokenExpiry() {
  *
  * @param {{ apiKey: string, pin: string, totpSecret: string }} creds
  */
-async function loginWithTotp({ apiKey, pin, totpSecret }, localAddress = null) {
+async function loginWithTotp({ apiKey, pin, totpSecret }, httpsAgent = null) {
   if (!apiKey || !pin || !totpSecret) {
     throw new Error('Upstox credentials incomplete — api_key, pin and totp_secret are required');
   }
@@ -75,7 +76,7 @@ async function loginWithTotp({ apiKey, pin, totpSecret }, localAddress = null) {
         },
         timeout: 15_000,
         validateStatus: () => true,
-        ...(localAddress && { localAddress }),
+        ...(httpsAgent && { httpsAgent }),
       }
     );
   } catch (netErr) {
@@ -121,37 +122,33 @@ function invalidateSession(userId) {
  * Returns a valid Upstox access token for the user, logging in if needed.
  * Re-logins whenever the stored credentials change (fingerprint mismatch).
  */
-async function getSessionForUser(userId, creds) {
+async function getSessionForUser(userId, creds, brokerData = null) {
   const fp = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return cached.accessToken;
+    return { accessToken: cached.accessToken, agent: cached.agent ?? null };
   }
 
-  // Resolve outbound IP once per session — cached 5 min by ipRouter
-  const localAddress = await getOutboundIp(userId);
+  // Resolve proxy agent for this user
+  const agent = getProxyAgent(userId, brokerData);
 
-  const session = await withIpFallback(userId, localAddress, (addr) =>
-    loginWithTotp(creds, addr)
+  const session = await withProxyFallback(userId, agent, (ag) =>
+    loginWithTotp(creds, ag)
   );
 
-  // After withIpFallback, the cache may have been updated to null if
-  // EADDRNOTAVAIL was hit — re-read so we store the effective address.
-  const effectiveAddr = await getOutboundIp(userId); // cache hit — no Firestore read
-
   _sessionCache.set(userId, {
-    accessToken:  session.accessToken,
-    credsHash:    fp,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + _msUntilNextTokenExpiry(),
+    accessToken: session.accessToken,
+    credsHash:   fp,
+    agent,
+    expiresAt:   Date.now() + _msUntilNextTokenExpiry(),
   });
 
   console.log(
-    `[Upstox] ✅ Session ${cached ? 'rebuilt (credentials changed)' : 'created'} ` +
+    `[Upstox] ✅ Session ${cached ? 'rebuilt' : 'created'} ` +
     `for user ${userId}${session.userId ? ` — client ${session.userId}` : ''}` +
-    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : '')
+    (agent ? ` (via proxy)` : ' (direct)')
   );
-  return session.accessToken;
+  return { accessToken: session.accessToken, agent };
 }
 
 // ── Instrument master ─────────────────────────────────────────────────────────
@@ -269,7 +266,7 @@ async function placeOrderForUser({
     is_amo:             isAmo,
   };
 
-  const _placeOnce = (token) => withIpFallback(userId, _sessionCache.get(userId)?.localAddress ?? null, (addr) =>
+  const _placeOnce = (token, ag) => withProxyFallback(userId, ag, (resolvedAgent) =>
     axios.post(
       `${UPSTOX_BASE}/v2/order/place`,
       body,
@@ -281,17 +278,17 @@ async function placeOrderForUser({
         },
         timeout: 15_000,
         validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
+        ...(resolvedAgent && { httpsAgent: resolvedAgent }),
       }
     )
   );
 
   // Up to two attempts — an expired token surfaces as HTTP 401/403.
-  let accessToken = await getSessionForUser(userId, creds);
+  let { accessToken, agent } = await getSessionForUser(userId, creds);
   let res;
   for (let attempt = 1; ; attempt++) {
     try {
-      res = await _placeOnce(accessToken);
+      res = await _placeOnce(accessToken, agent);
     } catch (netErr) {
       // True network failure (timeout, DNS)
       throw new Error(`Upstox network error on order placement: ${netErr.message}`);
@@ -301,7 +298,7 @@ async function placeOrderForUser({
     if ((res.status === 401 || res.status === 403) && attempt < 2) {
       console.warn(`[Upstox] HTTP ${res.status} on placement — re-login for ${userId}`);
       invalidateSession(userId);
-      accessToken = await getSessionForUser(userId, creds);
+      ({ accessToken, agent } = await getSessionForUser(userId, creds));
       continue;
     }
     break;

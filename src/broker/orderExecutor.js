@@ -23,9 +23,10 @@ const axios      = require('axios');
 const crypto     = require('crypto');
 const speakeasy  = require('speakeasy');
 const admin      = require('firebase-admin');
-const riskManager  = require('./riskManager');
-const { findToken } = require('./scripMaster');
-const upstox       = require('./upstox');
+const riskManager    = require('./riskManager');
+const { findToken }  = require('./scripMaster');
+const upstox         = require('./upstox');
+const proxyManager   = require('./proxyManager');
 const dhan         = require('./dhan');
 const zerodha      = require('./zerodha');
 const fyers        = require('./fyers');
@@ -34,7 +35,7 @@ const aliceblue    = require('./aliceblue');
 const kotakneo     = require('./kotakneo');
 const mstock       = require('./mstock');
 const shoonya      = require('./shoonya');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback, getOutboundIp, withIpFallback } = require('./ipRouter');
 
 // ── Base URL ──────────────────────────────────────────────────────────────────
 
@@ -211,14 +212,17 @@ async function _getUserCredentials(userId) {
  * Returns { authToken, apiKey } or throws.
  *
  * @param {{ clientId, apiKey, totpSecret, pin }} creds
- * @param {string|null} localAddress  — outbound IP to bind (null = server default)
+ * @param {object|null} httpsAgent  — proxy agent (null = direct connection)
+ * @param {string|null} egressIp   — visible egress IP to put in X-Client* headers
  * @returns {Promise<{ authToken: string, apiKey: string }>}
  */
-async function _loginUser({ clientId, apiKey, totpSecret, pin }, localAddress = null) {
+async function _loginUser({ clientId, apiKey, totpSecret, pin }, httpsAgent = null, egressIp = null) {
   const totp = speakeasy.totp({
     secret:   totpSecret,
     encoding: 'base32',
   });
+
+  const ip = egressIp || '127.0.0.1';
 
   const res = await axios.post(
     `${ANGEL_BASE}/rest/auth/angelbroking/user/v1/loginByPassword`,
@@ -233,13 +237,13 @@ async function _loginUser({ clientId, apiKey, totpSecret, pin }, localAddress = 
         'Accept':           'application/json',
         'X-UserType':       'USER',
         'X-SourceID':       'WEB',
-        'X-ClientLocalIP':  localAddress || '127.0.0.1',
-        'X-ClientPublicIP': localAddress || '127.0.0.1',
+        'X-ClientLocalIP':  ip,
+        'X-ClientPublicIP': ip,
         'X-MACAddress':     '00:00:00:00:00:00',
         'X-PrivateKey':     apiKey,
       },
       timeout: 15_000,
-      ...(localAddress && { localAddress }),
+      ...(httpsAgent && { httpsAgent }),
     }
   );
 
@@ -283,7 +287,7 @@ const _credsFingerprint = (c) => crypto
   .digest('hex')
   .slice(0, 16);
 
-async function _getSessionForUser(userId) {
+async function _getSessionForUser(userId, brokerData = null) {
   // Always resolve credentials first — Firestore read per placement is cheap
   // and guarantees an updated broker doc (new account / rotated pin) takes
   // effect on the very next order instead of after the 3h TTL.
@@ -299,44 +303,44 @@ async function _getSessionForUser(userId) {
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
     return {
-      authToken:   cached.authToken,
-      apiKey:      cached.apiKey,
-      credSource:  cached.credSource ?? null,
-      localAddress: cached.localAddress ?? null,
+      authToken:  cached.authToken,
+      apiKey:     cached.apiKey,
+      credSource: cached.credSource ?? null,
+      agent:      cached.agent ?? null,
+      egressIp:   cached.egressIp ?? null,
     };
   }
 
-  // Resolve outbound IP once per session — cached 5 min by ipRouter
-  const localAddress = await getOutboundIp(userId);
+  // Resolve proxy agent and egress IP for this user
+  const agent    = getProxyAgent(userId, brokerData);
+  const egressIp = getEgressIp(userId, brokerData);
 
-  const session = await withIpFallback(userId, localAddress, (addr) =>
-    _loginUser(creds, addr)
+  const session = await withProxyFallback(userId, agent, (ag) =>
+    _loginUser(creds, ag, egressIp)
   );
 
-  // After withIpFallback, the cache may have been updated to null if
-  // EADDRNOTAVAIL was hit — re-read so we store the effective address.
-  const effectiveAddr = await getOutboundIp(userId); // cache hit — no Firestore read
-
   _sessionCache.set(userId, {
-    authToken:    session.authToken,
-    apiKey:       creds.apiKey,
-    credSource:   creds.credSource ?? null,
-    credsHash:    fp,
-    clientId:     creds.clientId,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    authToken:  session.authToken,
+    apiKey:     creds.apiKey,
+    credSource: creds.credSource ?? null,
+    credsHash:  fp,
+    clientId:   creds.clientId,
+    agent,
+    egressIp,
+    expiresAt:  Date.now() + SESSION_TTL_MS,
   });
 
   console.log(
-    `[OrderExecutor] ✅ Session ${cached ? 'rebuilt (credentials changed)' : 'created'} ` +
+    `[OrderExecutor] ✅ Session ${cached ? 'rebuilt' : 'created'} ` +
     `for user ${userId} — client ${creds.clientId} (source: ${creds.credSource ?? '?'})` +
-    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : '')
+    (egressIp ? ` egressIp=${egressIp}` : ' (direct)')
   );
   return {
-    authToken:    session.authToken,
-    apiKey:       creds.apiKey,
-    credSource:   creds.credSource ?? null,
-    localAddress: effectiveAddr,
+    authToken:  session.authToken,
+    apiKey:     creds.apiKey,
+    credSource: creds.credSource ?? null,
+    agent,
+    egressIp,
   };
 }
 
@@ -348,15 +352,16 @@ function _invalidateSession(userId) {
 
 // ── _buildHeaders ─────────────────────────────────────────────────────────────
 
-function _buildHeaders(authToken, apiKey, localAddress = null) {
+function _buildHeaders(authToken, apiKey, egressIp = null) {
+  const ip = egressIp || '127.0.0.1';
   return {
     'Content-Type':     'application/json',
     'Accept':           'application/json',
     'Authorization':    `Bearer ${authToken}`,
     'X-UserType':       'USER',
     'X-SourceID':       'WEB',
-    'X-ClientLocalIP':  localAddress || '127.0.0.1',
-    'X-ClientPublicIP': localAddress || '127.0.0.1',
+    'X-ClientLocalIP':  ip,
+    'X-ClientPublicIP': ip,
     'X-MACAddress':     '00:00:00:00:00:00',
     'X-PrivateKey':     apiKey,
   };
@@ -376,21 +381,19 @@ function _buildHeaders(authToken, apiKey, localAddress = null) {
 async function _requestForUser(userId, method, path, data = null) {
   let session = await _getSessionForUser(userId);
 
-  const _makeOpts = (s, addr) => {
+  const _makeOpts = (s) => {
     const opts = {
       method,
       url:     `${ANGEL_BASE}${path}`,
-      headers: _buildHeaders(s.authToken, s.apiKey, addr),
+      headers: _buildHeaders(s.authToken, s.apiKey, s.egressIp),
       timeout: 15_000,
-      ...(addr && { localAddress: addr }),
+      ...(s.agent && { httpsAgent: s.agent }),
     };
     if (data) opts.data = data;
     return opts;
   };
 
   const _handleResponse = async (res, isRetry = false) => {
-    // Failure shapes: Angel One uses "status":false on most endpoints but
-    // "success":false (+ errorCode/message) on order endpoints — honor both.
     const failed =
       res.data?.status === false ||
       res.data?.success === false;
@@ -407,8 +410,8 @@ async function _requestForUser(userId, method, path, data = null) {
         console.warn(`[OrderExecutor] Token expired for user ${userId} — refreshing...`);
         _invalidateSession(userId);
         session = await _getSessionForUser(userId);
-        const retryRes = await withIpFallback(userId, session.localAddress, (addr) =>
-          axios(_makeOpts(session, addr))
+        const retryRes = await withProxyFallback(userId, session.agent, (ag) =>
+          axios({ ..._makeOpts(session), ...(ag && { httpsAgent: ag }) })
         );
         return _handleResponse(retryRes, true);
       }
@@ -419,18 +422,17 @@ async function _requestForUser(userId, method, path, data = null) {
   };
 
   try {
-    const res = await withIpFallback(userId, session.localAddress, (addr) =>
-      axios(_makeOpts(session, addr))
+    const res = await withProxyFallback(userId, session.agent, (ag) =>
+      axios({ ..._makeOpts(session), ...(ag && { httpsAgent: ag }) })
     );
     return _handleResponse(res);
   } catch (err) {
-    // Both 401 and 403 indicate an expired/invalid JWT from Angel One
     if (err.response?.status === 401 || err.response?.status === 403) {
       console.warn(`[OrderExecutor] HTTP ${err.response.status} for user ${userId} — refreshing session...`);
       _invalidateSession(userId);
       session = await _getSessionForUser(userId);
-      const retryRes = await withIpFallback(userId, session.localAddress, (addr) =>
-        axios(_makeOpts(session, addr))
+      const retryRes = await withProxyFallback(userId, session.agent, (ag) =>
+        axios({ ..._makeOpts(session), ...(ag && { httpsAgent: ag }) })
       );
       if (retryRes.data?.status === false) {
         throw new Error(`Angel One error after retry: ${retryRes.data?.message}`);
@@ -440,6 +442,7 @@ async function _requestForUser(userId, method, path, data = null) {
     throw err;
   }
 }
+
 
 // ── Paper trading ─────────────────────────────────────────────────────────────
 // When app_config/algo_risk.paper_trading === true, all order placement calls
@@ -783,18 +786,18 @@ async function placeOrder({
     // Raw axios (not _requestForUser) so HTTP status, content-type and the
     // untouched body are available for diagnostics when Angel One returns a
     // success-shaped response without an order id.
-    const _placeOnce = (sess) => withIpFallback(userId, sess.localAddress, (addr) =>
+    const _placeOnce = (sess) => withProxyFallback(userId, sess.agent, (ag) =>
       axios({
         method:  'POST',
         url:     `${ANGEL_BASE}/rest/secure/angelbroking/order/v1/placeOrder`,
-        headers: _buildHeaders(sess.authToken, sess.apiKey, addr),
+        headers: _buildHeaders(sess.authToken, sess.apiKey, sess.egressIp),
         timeout: 15_000,
         data:    payload,
-        ...(addr && { localAddress: addr }),
+        ...(ag && { httpsAgent: ag }),
       })
     );
 
-    let placeSession = await _getSessionForUser(userId);
+    let placeSession = await _getSessionForUser(userId, brokerData);
     let placeRes;
     let attempt = 0;
     // Up to two attempts: the first placement may fail with AG7002 while a
@@ -807,7 +810,7 @@ async function placeOrder({
         if ((err.response?.status === 401 || err.response?.status === 403) && attempt < 2) {
           console.warn(`[OrderExecutor] HTTP ${err.response.status} on placement — re-login for ${userId}`);
           _invalidateSession(userId);
-          placeSession = await _getSessionForUser(userId);
+          placeSession = await _getSessionForUser(userId, brokerData);
           continue;
         }
         throw err;
@@ -821,7 +824,7 @@ async function placeOrder({
       if (rejected0 && code0 === 'AG7002' && attempt < 2) {
         console.warn(`[OrderExecutor] AG7002 on placement for ${userId} — forcing fresh session and retrying once`);
         _invalidateSession(userId);
-        placeSession = await _getSessionForUser(userId);
+        placeSession = await _getSessionForUser(userId, brokerData);
         continue;
       }
       break;

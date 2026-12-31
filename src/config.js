@@ -25,6 +25,7 @@ module.exports = {
     port:           parseInt(process.env.PORT || '3001', 10),
     allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
     publicUrl:      process.env.SERVER_PUBLIC_URL || 'http://31.172.87.141:3002',
+    publicIp:       process.env.SERVER_IP || '31.172.87.141',
   },
 
   firebase: {
