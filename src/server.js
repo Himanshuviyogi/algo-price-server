@@ -274,7 +274,13 @@ app.post('/admin/invalidate-user-cache', requireAuth('admin'), async (req, res) 
     const { invalidateSession }   = require('./broker/orderExecutor');
     invalidateIpCache(userId);
     invalidateSession(userId);
-    console.log(`[Admin] 🔄 Cache invalidated for user ${userId}`);
+    // Bust per-broker session caches — each stores its own dhanBase / agent etc.
+    // Without this, stale sessions survive up to their individual TTLs after a
+    // config or code change.
+    for (const mod of ['dhan','upstox','zerodha','mstock','shoonya','fyers','groww']) {
+      try { require(`./broker/${mod}`).invalidateSession(userId); } catch {}
+    }
+    console.log(`[Admin] 🔄 Cache invalidated for user ${userId} (all brokers + ipRouter)`);
     res.json({ success: true, userId });
   } catch (err) {
     console.error('[Admin] invalidate-user-cache error:', err.message);
