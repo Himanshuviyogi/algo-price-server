@@ -373,6 +373,94 @@ async function cmdUser(uidArg) {
   sep();
 }
 
+// 8. DHAN-TEST — reproduce Dhan's IP-whitelist verdict through the user's proxy
+// Usage: node manage-ip-pool.js dhan-test <uid>
+//
+// Probes, ALL through the assigned proxy agent (never direct):
+//   a) api64.ipify.org  — address Dhan-style dual-stack endpoints would see
+//   b) api.ipify.org     — can the proxy reach IPv4-only internet at all
+//   c) api.dhan.co/v2/fundlimit with the user's real token — Dhan's own answer
+//      200 = whitelist passes; DH-911/403 = Dhan rejects the source address
+async function cmdDhanTest(uidArg) {
+  console.log('\n🏦  Dhan whitelist test through assigned proxy\n');
+  sep();
+
+  const uid = uidArg || await prompt('Firebase UID');
+  const uSnap = await db.collection('users').doc(uid).get();
+  if (!uSnap.exists) { err(`User ${uid} not found.`); sep(); return; }
+  const u = uSnap.data();
+
+  const bSnap = await db.collection('users').doc(uid)
+    .collection('broker_connections').doc('dhan').get();
+  if (!bSnap.exists) { err(`No dhan broker_connection doc for ${uid}`); sep(); return; }
+  const b = bSnap.data();
+  const accessToken = b.access_token, clientId = b.client_id;
+
+  console.log(`  Assigned IP : ${_plainHost(u.assigned_ip || '') || '—'}`);
+  console.log(`  Proxy Host  : ${_plainHost(u.proxy_host || '')}`);
+  console.log(`  Proxy Port  : ${u.proxy_port || '—'}`);
+  console.log(`  Dhan client : ${clientId || '—'}  token: ${accessToken ? 'present' : 'MISSING'}`);
+  console.log('');
+
+  if (!u.proxy_host || !u.proxy_port) {
+    err('No proxy assigned to this user — order would leave from the server default IP.');
+    sep(); return;
+  }
+  if (!accessToken) {
+    err('No Dhan access token saved — user must regenerate it in the app.');
+    sep(); return;
+  }
+
+  const proxyUrl = _buildUrl({
+    protocol:  u.proxy_protocol || 'http',
+    username:  u.proxy_username,
+    password:  u.proxy_password,
+    host:      u.proxy_host,
+    port:      u.proxy_port,
+  });
+  const agent = proxyUrl.startsWith('socks')
+    ? new SocksProxyAgent(proxyUrl)
+    : new HttpsProxyAgent(proxyUrl);
+
+  const probe = async (label, url, headers = {}) => {
+    try {
+      const r = await axios.get(url, {
+        httpsAgent: agent, timeout: 12_000, validateStatus: () => true, headers,
+      });
+      const body = typeof r.data === 'object' ? JSON.stringify(r.data) : String(r.data ?? '');
+      console.log(`  ${label}: HTTP ${r.status}  ${body.slice(0, 220)}`);
+      return r;
+    } catch (e) {
+      console.log(`  ${label}: FAILED (${e.code ?? e.message})`);
+      return null;
+    }
+  };
+
+  await probe('Proxy egress (dual-stack view)', 'https://api64.ipify.org?format=json');
+  await probe('Proxy egress (IPv4-only service)', 'https://api.ipify.org?format=json');
+  console.log('');
+  const r = await probe('Dhan /fundlimit (real verdict)',
+    'https://api.dhan.co/v2/fundlimit',
+    { 'access-token': accessToken, 'Content-Type': 'application/json', 'Accept': 'application/json' });
+
+  sep();
+  if (!r) { err('Proxy unreachable — see error above.'); }
+  else if (r.status === 200) {
+    ok('Dhan accepted the call through the assigned proxy — whitelist PASSES at session level.');
+    info('If the order still fails with DH-911, paste the placement-time server log line.');
+  } else if (/DH-911|invalid\s*ip|whitelist/i.test(JSON.stringify(r.data ?? {}))) {
+    err('Dhan rejects the source address of this proxy connection itself.');
+    info('Either the proxy exits to Dhan over a different address than the whitelisted IPv6,');
+    info('or Dhan\'s Static IP whitelist cannot validate IPv6 sources. Whitelist the IPv4');
+    info('egress reported above (if any) or move this user to an IPv4-assigned proxy.');
+  } else if (r.status === 401 || r.status === 403) {
+    err('Token-level rejection — regenerate the Dhan access token and re-run this command.');
+  } else {
+    err(`Unexpected Dhan response — inspect HTTP ${r.status} body above.`);
+  }
+  sep();
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -392,6 +480,7 @@ async function main() {
     assign <ip> <uid>      Assign IP to a user
     revoke <ip>            Free an assigned IP
     user <uid>             Show proxy info for a user
+    dhan-test <uid>        Test Dhan IP-whitelist verdict through user's proxy
     `);
     process.exit(0);
   }
@@ -404,6 +493,7 @@ async function main() {
     else if (cmd === 'assign')     await cmdAssign(arg1, arg2);
     else if (cmd === 'revoke')     await cmdRevoke(arg1);
     else if (cmd === 'user')       await cmdUser(arg1);
+    else if (cmd === 'dhan-test')  await cmdDhanTest(arg1);
     else {
       err(`Unknown command: ${cmd}`);
       info('Run: node manage-ip-pool.js help');

@@ -166,6 +166,13 @@ async function loginWithCreds({ clientId, accessToken }, agent = null) {
     })
   );
   if (res.status === 401 || res.status === 403) {
+    const code = res.data?.errorCode ?? res.data?.errorcode ?? '';
+    if (code === 'DH-911' || /invalid\s*ip|not\s*whitelisted/i.test(String(res.data?.errorMessage ?? ''))) {
+      throw new Error(
+        'Dhan says the calling IP is not whitelisted (DH-911) even for this validation call. ' +
+        'The whitelist entry does not match the address Dhan sees for requests through the assigned proxy.'
+      );
+    }
     throw new Error(
       'Dhan access token is invalid or expired — please open the Dhan app, ' +
       'generate a new access token, and paste it in the broker setup screen'
