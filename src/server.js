@@ -10,6 +10,11 @@
  *   6. Auto-login at market open, disconnect at market close
  */
 
+// ── Force Node.js to use Google DNS (8.8.8.8) ────────────────────────────────
+// The VPS default DNS (127.0.0.1) blocks Angel One and broker domains.
+// This must run before any network calls.
+require('dns').setServers(['8.8.8.8', '1.1.1.1']);
+
 require('dotenv').config();
 
 const express   = require('express');
