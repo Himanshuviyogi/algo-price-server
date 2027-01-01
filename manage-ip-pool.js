@@ -21,6 +21,17 @@ const readline  = require('readline');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 const { SocksProxyAgent } = require('socks-proxy-agent');
 
+// ── IPv6-safe host helpers (mirror src/broker/ipRouter.js) ───────────────────
+// Proxy hosts may be stored raw ("2a0:db8::1") or bracketed ("[2a0:db8::1]").
+// URL components need brackets; headers/storage/whitelist strings must NOT have them.
+const _hostForUrl = (h) => {
+  const s = String(h ?? '').trim().replace(/^\[/, '').replace(/\]$/, '');
+  return s.includes(':') ? `[${s}]` : s;
+};
+const _plainHost = (h) => String(h ?? '').trim().replace(/^\[/, '').replace(/\]$/, '');
+const _buildUrl  = ({ protocol = 'http', username, password, host, port }) =>
+  `${protocol}://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${_hostForUrl(host)}:${port}`;
+
 // ── Firebase init ─────────────────────────────────────────────────────────────
 const serviceAccount = require(process.env.FIREBASE_SERVICE_ACCOUNT || './firebase-service-account.json');
 admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
@@ -99,13 +110,14 @@ async function cmdTestProxy(proxyUrl, expectedIp) {
       sep();
       return;
     }
-    proxyUrl = `${proto}://${encodeURIComponent(u)}:${encodeURIComponent(pw)}@${h}:${p}`;
+    proxyUrl = _buildUrl({ protocol: proto, username: u, password: pw, host: h, port: p });
     expectedIp = process.env.PROXY_IP || h;
   }
 
   const safe = proxyUrl.replace(/:([^:@]+)@/, ':***@');
   info(`Proxy URL : ${safe}`);
-  if (expectedIp) info(`Expected  : ${expectedIp}`);
+  if (expectedIp) info(`Expected  : ${_plainHost(expectedIp)}`);
+  const expectedPlain = _plainHost(expectedIp || '');
 
   try {
     const agent = proxyUrl.startsWith('socks')
@@ -117,8 +129,8 @@ async function cmdTestProxy(proxyUrl, expectedIp) {
       timeout: 10000,
     });
     const seen = res.data.ip;
-    if (expectedIp && seen !== expectedIp) {
-      err(`Egress IP mismatch! Got ${seen}, expected ${expectedIp}`);
+    if (expectedPlain && _plainHost(seen) !== expectedPlain) {
+      err(`Egress IP mismatch! Got ${seen}, expected ${expectedPlain}`);
     } else {
       ok(`Proxy works! Broker will see IP: ${seen}`);
     }
@@ -164,14 +176,15 @@ async function cmdAdd() {
 
   // Test the proxy before saving
   console.log('\n  Testing proxy before adding...');
-  const proxyUrl = `${proto}://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${host}:${port}`;
+  const plainHost = _plainHost(host);
+  const proxyUrl = _buildUrl({ protocol: proto, username, password, host, port });
   try {
     const agent = proxyUrl.startsWith('socks')
       ? new SocksProxyAgent(proxyUrl)
       : new HttpsProxyAgent(proxyUrl);
     const res = await axios.get('https://api64.ipify.org?format=json', { httpsAgent: agent, timeout: 10000 });
-    const seen = res.data.ip;
-    if (seen !== ip) {
+    const seen = _plainHost(res.data.ip);
+    if (seen !== _plainHost(ip)) {
       console.log(`  ⚠️   Proxy works but egress IP is ${seen}, not ${ip}.`);
       const cont = await prompt('Continue anyway? [y/N]');
       if (cont.toLowerCase() !== 'y') { info('Aborted.'); return; }
@@ -190,7 +203,7 @@ async function cmdAdd() {
     status:         'free',
     assigned_to:    null,
     assigned_at:    null,
-    proxy_host:     host,
+    proxy_host:     plainHost,
     proxy_port:     parseInt(port, 10),
     proxy_username: username,
     proxy_password: password,
@@ -200,7 +213,7 @@ async function cmdAdd() {
 
   ok(`IP added to pool!`);
   info(`Doc ID: ${ref.id}`);
-  info(`Egress IP: ${ip} — tell users to whitelist this at their broker.`);
+  info(`Egress IP: ${_plainHost(ip)} — tell users to whitelist this at their broker.`);
   sep();
 }
 
@@ -243,16 +256,18 @@ async function cmdAssign(ipArg, uidArg) {
     assigned_at: admin.firestore.FieldValue.serverTimestamp(),
   });
 
-  // Write proxy credentials to user doc for price server to read
+  // Write proxy credentials to user doc for price server to read.
+  // Host and IP are stored WITHOUT IPv6 brackets — the server brackets them
+  // itself when building proxy URLs.
   batch.update(db.collection('users').doc(uid), {
-    assigned_ip:    ipData.ip,
+    assigned_ip:    _plainHost(ipData.ip),
     assigned_ip_id: ipDoc.id,
-    proxy_host:     ipData.proxy_host,
+    proxy_host:     _plainHost(ipData.proxy_host),
     proxy_port:     ipData.proxy_port,
     proxy_username: ipData.proxy_username,
     proxy_password: ipData.proxy_password,
     proxy_protocol: ipData.proxy_protocol || 'http',
-    proxy_ip:       ipData.ip,
+    proxy_ip:       _plainHost(ipData.ip),
   });
 
   await batch.commit();
@@ -328,8 +343,8 @@ async function cmdUser(uidArg) {
   console.log(`\n  UID           : ${uid}`);
   console.log(`  Name          : ${d.name || '—'}`);
   console.log(`  Phone         : ${d.phone_number || '—'}`);
-  console.log(`  Assigned IP   : ${d.assigned_ip || '—'}`);
-  console.log(`  Proxy Host    : ${d.proxy_host || '—'}`);
+  console.log(`  Assigned IP   : ${_plainHost(d.assigned_ip || '')}`);
+  console.log(`  Proxy Host    : ${_plainHost(d.proxy_host || '')}`);
   console.log(`  Proxy Port    : ${d.proxy_port || '—'}`);
   console.log(`  Proxy User    : ${d.proxy_username || '—'}`);
   console.log(`  Proxy Protocol: ${d.proxy_protocol || '—'}`);
@@ -337,7 +352,13 @@ async function cmdUser(uidArg) {
   if (d.proxy_host && d.proxy_port) {
     console.log('\n  Testing proxy...');
     try {
-      const proxyUrl = `${d.proxy_protocol || 'http'}://${encodeURIComponent(d.proxy_username)}:${encodeURIComponent(d.proxy_password)}@${d.proxy_host}:${d.proxy_port}`;
+      const proxyUrl = _buildUrl({
+        protocol:  d.proxy_protocol || 'http',
+        username:   d.proxy_username,
+        password:   d.proxy_password,
+        host:       d.proxy_host,
+        port:       d.proxy_port,
+      });
       const agent = proxyUrl.startsWith('socks')
         ? new SocksProxyAgent(proxyUrl)
         : new HttpsProxyAgent(proxyUrl);

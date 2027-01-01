@@ -87,12 +87,31 @@ function _platformDefaults() {
 
 // ── Build proxy URL & agent ───────────────────────────────────────────────────
 
+// IPv6-safe host handling. Proxy hosts may be stored raw ("2a0:db8::1")
+// or bracketed ("[2a0:db8::1]") — normalize both ways:
+//   _hostForUrl — URL component form. IPv6 literals MUST be bracketed:
+//     http://user:pass@2a0:db8::1:10981  ❌ unparseable
+//     http://user:pass@[2a0:db8::1]:10981 ✅
+//   _plainHost  — header/whitelist/storage form (brackets stripped), used for
+//     Angel's X-ClientPublicIP and pool ip == matching.
+function _hostForUrl(host) {
+  const h = String(host ?? '').trim();
+  if (!h) return h;
+  const stripped = h.replace(/^\[/, '').replace(/\]$/, '');
+  return stripped.includes(':') ? `[${stripped}]` : stripped;
+}
+
+function _plainHost(host) {
+  return String(host ?? '').trim().replace(/^\[/, '').replace(/\]$/, '');
+}
+
 function _buildProxyUrl({ host, port, user, pass, protocol }) {
   const enc = encodeURIComponent;
+  const hostPart = _hostForUrl(host);
   if (user && pass) {
-    return `${protocol}://${enc(user)}:${enc(pass)}@${host}:${port}`;
+    return `${protocol}://${enc(user)}:${enc(pass)}@${hostPart}:${port}`;
   }
-  return `${protocol}://${host}:${port}`;
+  return `${protocol}://${hostPart}:${port}`;
 }
 
 const _agentCache = new Map(); // proxyUrl → agent instance
@@ -123,12 +142,12 @@ function _resolveConfig(brokerData, userData = null) {
   const uPort = userData?.proxy_port
   if (uHost && uPort) {
     return {
-      host:     uHost,
+      host:     _plainHost(uHost),
       port:     uPort,
       user:     userData.proxy_username || null,
       pass:     userData.proxy_password || null,
       protocol: (userData.proxy_protocol || 'http').toLowerCase(),
-      ip:       userData.proxy_ip || uHost,
+      ip:       _plainHost(userData.proxy_ip || uHost),
     }
   }
 
@@ -137,17 +156,19 @@ function _resolveConfig(brokerData, userData = null) {
   const port = brokerData?.proxy_port
   if (host && port) {
     return {
-      host,
+      host:     _plainHost(host),
       port,
       user:     brokerData.proxy_username || null,
       pass:     brokerData.proxy_password || null,
       protocol: (brokerData.proxy_protocol || 'http').toLowerCase(),
-      ip:       brokerData.proxy_ip || host,
+      ip:       _plainHost(brokerData.proxy_ip || host),
     }
   }
 
   // 3. Platform default
-  return _platformDefaults()
+  const def = _platformDefaults();
+  if (def) def.ip = _plainHost(def.ip);
+  return def
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -173,11 +194,11 @@ async function getProxyAgent(userId, brokerData) {
  */
 async function getEgressIp(userId, brokerData) {
   if (!userId || userId === '__owner_test__') {
-    return _platformDefaults()?.ip ?? process.env.SERVER_IP ?? null;
+    return _plainHost(_platformDefaults()?.ip ?? process.env.SERVER_IP ?? null);
   }
   const userData = await _getUserProxyData(userId);
   const config = _resolveConfig(brokerData, userData);
-  return config?.ip ?? process.env.SERVER_IP ?? null;
+  return config?.ip ?? _plainHost(process.env.SERVER_IP ?? null);
 }
 
 // ── withProxyFallback ─────────────────────────────────────────────────────────
