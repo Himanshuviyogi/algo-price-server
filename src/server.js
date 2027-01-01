@@ -1362,12 +1362,21 @@ app.post('/oauth/exchange/shoonya', async (req, res) => {
     const d = snap.data();
     if (!d.app_key || !d.secret_code) return res.status(400).json({ success: false, error: 'app_key and secret_code required' });
     const sh = require('./broker/shoonya');
+    const keyPreview = `${String(d.app_key).slice(0, 4)}…(len=${String(d.app_key).length})`;
+    console.log(`[OAuth/Shoonya] exchange for ${uid}: app_key=${keyPreview} code=${String(auth_code).slice(0, 6)}…`);
     let session;
     try {
-      session = await sh.exchangeToken({ appKey: d.app_key, secretCode: d.secret_code, authCode: auth_code });
-    } catch (e) { return res.json({ success: false, error: e.message }); }
+      // GenAcsTok must egress from the IP whitelisted against this Client ID —
+      // route the call through the user's assigned proxy, falling back to the
+      // server IP if the proxy is unreachable.
+      session = await sh.exchangeToken({ appKey: d.app_key, secretCode: d.secret_code, authCode: auth_code }, uid);
+    } catch (e) {
+      console.error(`[OAuth/Shoonya] Exchange failed for ${uid}: ${e.message}`);
+      return res.json({ success: false, error: e.message });
+    }
     await snap.ref.update({
       is_connected:      true,
+      disconnected_reason: null,
       susertoken:        session.susertoken,
       user_id:           session.userId ?? d.user_id ?? '',
       token_expires_at:  Date.now() + 24 * 60 * 60 * 1000,
@@ -1376,6 +1385,55 @@ app.post('/oauth/exchange/shoonya', async (req, res) => {
     console.log(`[OAuth/Shoonya] ✅ Token saved for ${uid}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+// ── GET /oauth/callback/shoonya ───────────────────────────────────────────────
+// Browser fallback for users whose registered redirect URL is the server
+// callback instead of the localhost URL the WebView intercepts. The mobile
+// WebView normally intercepts the redirect before it reaches the server.
+app.get('/oauth/callback/shoonya', async (req, res) => {
+  const { code, state: stateUid, client_id: clientId } = req.query;
+  if (!code) {
+    console.warn('[OAuth/Shoonya] Callback missing code');
+    return res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=missing_code`);
+  }
+  try {
+    let snap = null;
+    if (stateUid) {
+      const s = await admin.firestore().collection('users').doc(stateUid).collection('broker_connections').doc('shoonya').get();
+      if (s.exists) snap = s;
+    }
+    // Shoonya's authorize URL carries no state param, so when the uid is
+    // unknown find the connection whose app_key issued this code.
+    if (!snap && clientId) {
+      const group = await admin.firestore().collectionGroup('broker_connections').get();
+      snap = group.docs.find(d => d.id === 'shoonya' && d.data()?.app_key === clientId) ?? null;
+    }
+    if (!snap) {
+      return res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=credentials_not_found`);
+    }
+    const uid = snap.ref.path.split('/')[1];
+    const d = snap.data();
+    if (!d.app_key || !d.secret_code) {
+      return res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=app_key_and_secret_required`);
+    }
+    const sh = require('./broker/shoonya');
+    const session = await sh.exchangeToken(
+      { appKey: d.app_key, secretCode: d.secret_code, authCode: code }, uid
+    );
+    await snap.ref.update({
+      is_connected:      true,
+      disconnected_reason: null,
+      susertoken:        session.susertoken,
+      user_id:           session.userId ?? d.user_id ?? '',
+      token_expires_at:  Date.now() + 24 * 60 * 60 * 1000,
+      last_verified_at:  admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[OAuth/Shoonya] ✅ Token saved via browser callback for ${uid}`);
+    res.redirect(`${OAUTH_SUCCESS_URL}?broker=shoonya&uid=${uid}`);
+  } catch (err) {
+    console.error('[OAuth/Shoonya] Callback error:', err.message);
+    res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=${encodeURIComponent(err.message)}`);
+  }
 });
 
 // ── OAuth login URL endpoints ─────────────────────────────────────────────────

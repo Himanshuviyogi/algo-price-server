@@ -58,17 +58,21 @@ function _tokenExpiresAt() {
 }
 
 // ── buildLoginUrl ─────────────────────────────────────────────────────────────
+// Shoonya's authorize endpoint takes ONLY client_id — there is no redirect_uri
+// and no state parameter (see /api-documentation/manual-authentication-oauth).
+// After the user logs in, Shoonya redirects to the redirect URL registered
+// against their Client ID with ?code=<auth_code> appended. The WebView in the
+// app intercepts that redirect before any request is made; the server callback
+// route /oauth/callback/shoonya exists as the registered-URL fallback.
 function buildLoginUrl({ appKey, uid }) {
-  const params = new URLSearchParams({
-    client_id:    appKey,
-    state:        uid,
-    redirect_uri: 'http://localhost/oauth/callback/shoonya',
-  });
-  return `${OAUTH_URL}?${params.toString()}`;
+  void uid; // accepted for signature parity with the other broker adapters
+  return `${OAUTH_URL}?client_id=${encodeURIComponent(appKey)}`;
 }
 
 // ── exchangeToken ─────────────────────────────────────────────────────────────
-async function exchangeToken({ appKey, secretCode, authCode }, agent = null) {
+// POST /NorenWClientAPI/GenAcsTok — must egress from the IP whitelisted against
+// the user's Client ID, so this runs through their assigned proxy when present.
+async function exchangeToken({ appKey, secretCode, authCode }, userId = null, agent = null) {
   if (!appKey || !secretCode || !authCode) {
     throw new Error('Shoonya: appKey, secretCode and authCode are required');
   }
@@ -77,20 +81,23 @@ async function exchangeToken({ appKey, secretCode, authCode }, agent = null) {
     .update(appKey + secretCode + authCode)
     .digest('hex');
 
-  const res = await axios.post(
-    `${SH_BASE}/GenAcsTok`,
-    `jData=${JSON.stringify({ code: authCode, checksum })}`,
-    {
-      headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
-      timeout: 15_000,
-      validateStatus: () => true,
-      ...(agent && { httpsAgent: agent }),
-    }
+  const proxyAgent = agent ?? (userId ? await getProxyAgent(userId, null) : null);
+  const res = await withProxyFallback(userId, proxyAgent, (ag) =>
+    axios.post(
+      `${SH_BASE}/GenAcsTok`,
+      `jData=${JSON.stringify({ code: authCode, checksum })}`,
+      {
+        headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
+        timeout: 15_000,
+        validateStatus: () => true,
+        ...(ag && { httpsAgent: ag }),
+      }
+    )
   );
 
   const d = res.data;
   if (res.status >= 400 || d?.stat !== 'Ok' || !d?.susertoken) {
-    const msg = d?.emsg ?? `HTTP ${res.status}`;
+    const msg = d?.emsg ?? (d ? JSON.stringify(d).slice(0, 200) : `HTTP ${res.status}`);
     throw new Error(`Shoonya token exchange failed: ${msg}`);
   }
 
