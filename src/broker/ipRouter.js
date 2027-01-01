@@ -200,7 +200,7 @@ async function withProxyFallback(userId, agent, fn) {
   try {
     res = await fn(agent);
   } catch (err) {
-    // Network-level proxy errors
+    // Network-level proxy errors AND application-level 502/407/503 thrown as errors
     const isProxyErr =
       err.code === 'ECONNREFUSED' ||
       err.code === 'ECONNRESET'   ||
@@ -208,11 +208,12 @@ async function withProxyFallback(userId, agent, fn) {
       err.code === 'EADDRNOTAVAIL'||
       err.response?.status === 407 ||
       err.response?.status === 502 ||
-      err.response?.status === 503;
+      err.response?.status === 503 ||
+      /502|bad gateway|host not found|connection failed/i.test(err.message);
 
     if (agent && isProxyErr) {
       console.error(
-        `[IpRouter] ⚠️  Proxy error for user ${userId} (${err.code ?? err.response?.status}) — ` +
+        `[IpRouter] ⚠️  Proxy error for user ${userId} (${err.code ?? err.message?.slice(0, 60)}) — ` +
         `falling back to direct connection.`
       );
       return await fn(null);
