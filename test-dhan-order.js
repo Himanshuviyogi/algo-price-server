@@ -195,10 +195,26 @@ async function main() {
     headers: dhanHeaders, httpsAgent: agent, timeout: 15_000, validateStatus: () => true,
   });
   console.log(`    HTTP ${fl.status}  ${JSON.stringify(fl.data).slice(0, 200)}`);
+  console.log(`    x-amz-cf-pop: ${fl.headers?.['x-amz-cf-pop'] ?? 'none'}`);
   if (fl.status !== 200) {
     throw new Error(`/fundlimit failed HTTP ${fl.status} — ${JSON.stringify(fl.data).slice(0, 200)}`);
   }
   console.log('    ✅ Token valid, proxy accepted by Dhan');
+
+  // ── 5b. What IP does the proxy egress with for HTTPS to CloudFront? ───────
+  console.log('\n[5b] Checking egress IP via httpbin HTTPS (with api.dhan.co SNI)...');
+  try {
+    // Use the same agent (with api.dhan.co SNI) against httpbin to see what IP
+    // CloudFront/httpbin receives from this proxy for HTTPS connections
+    const agentNoSni = makeAgent(buildProxyUrl(proxy), null);
+    const r = await axios.get('https://httpbin.org/get', {
+      httpsAgent: agentNoSni, timeout: 12_000, validateStatus: () => true,
+    });
+    console.log(`    origin IP httpbin sees: ${r.data?.origin ?? JSON.stringify(r.data).slice(0, 100)}`);
+    console.log(`    x-forwarded-for: ${r.data?.headers?.['X-Forwarded-For'] ?? 'none'}`);
+  } catch (e) {
+    console.log(`    httpbin HTTPS failed: ${e.message}`);
+  }
 
   // ── 6. Resolve security ID from Dhan instrument master ───────────────────
   console.log(`\n[6] Resolving securityId for ${SYMBOL}...`);
