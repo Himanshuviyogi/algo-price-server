@@ -114,19 +114,51 @@ function _buildProxyUrl({ host, port, user, pass, protocol }) {
   return `${protocol}://${hostPart}:${port}`;
 }
 
-const _agentCache = new Map(); // proxyUrl → agent instance
+const _agentCache = new Map(); // proxyUrl+family → agent instance
 
-function _getAgent(proxyUrl) {
+// When a user's assigned egress is an IPv6 address the proxy itself must
+// connect to broker endpoints over IPv6 — otherwise the proxy's own outbound
+// TCP to a dual-stack host (CloudFront etc.) may leave over the provider's IPv4,
+// and the broker whitelists never match. We override the DNS lookup on the agent
+// to prefer AAAA when the egress IP is IPv6, A when it is IPv4.
+function _isIpv6(ip) {
+  return String(ip ?? '').includes(':');
+}
+
+function _getAgent(proxyUrl, egressIp = null) {
   if (!proxyUrl) return null;
-  if (_agentCache.has(proxyUrl)) return _agentCache.get(proxyUrl);
 
-  const agent = proxyUrl.startsWith('socks')
-    ? new SocksProxyAgent(proxyUrl)
-    : new HttpsProxyAgent(proxyUrl);
+  const family = _isIpv6(egressIp) ? 6 : (_isIpv6(proxyUrl) ? 6 : 4);
+  const cacheKey = `${proxyUrl}|family${family}`;
+  if (_agentCache.has(cacheKey)) return _agentCache.get(cacheKey);
 
-  _agentCache.set(proxyUrl, agent);
+  let agent;
+  if (proxyUrl.startsWith('socks')) {
+    agent = new SocksProxyAgent(proxyUrl);
+  } else {
+    // HttpsProxyAgent wraps an underlying http.Agent; pass a lookup function
+    // that prefers the correct address family so the proxy's own TCP outbound
+    // to broker domains uses the same family as the whitelisted egress IP.
+    const dns = require('dns');
+    const lookup = family === 6
+      ? (hostname, opts, cb) => {
+          dns.lookup(hostname, { family: 6 }, (err, addr, fam) => {
+            if (!err && addr) return cb(null, addr, fam);
+            dns.lookup(hostname, opts, cb); // fallback to whatever is available
+          });
+        }
+      : (hostname, opts, cb) => {
+          dns.lookup(hostname, { family: 4 }, (err, addr, fam) => {
+            if (!err && addr) return cb(null, addr, fam);
+            dns.lookup(hostname, opts, cb);
+          });
+        };
+    agent = new HttpsProxyAgent(proxyUrl, { lookup });
+  }
+
+  _agentCache.set(cacheKey, agent);
   const safe = proxyUrl.replace(/:([^:@]+)@/, ':***@');
-  console.log(`[IpRouter] 🔀 Proxy agent created: ${safe}`);
+  console.log(`[IpRouter] 🔀 Proxy agent created (IPv${family}): ${safe}`);
   return agent;
 }
 
@@ -180,12 +212,12 @@ async function getProxyAgent(userId, brokerData) {
   if (!userId || userId === '__owner_test__') {
     const def = _platformDefaults();
     if (!def) return null;
-    return _getAgent(_buildProxyUrl(def));
+    return _getAgent(_buildProxyUrl(def), def.ip);
   }
   const userData = await _getUserProxyData(userId);
   const config = _resolveConfig(brokerData, userData);
   if (!config) return null;
-  return _getAgent(_buildProxyUrl(config));
+  return _getAgent(_buildProxyUrl(config), config.ip);
 }
 
 /**
