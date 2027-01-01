@@ -220,16 +220,33 @@ async function placeOrderForUser({
 
   const d = res.data;
   console.log(`[Groww] order response HTTP ${res.status}: ${JSON.stringify(d).slice(0, 300)}`);
-  if (_isGrowwError(d, res.status) || !d?.groww_order_id) {
+
+  const payload     = d?.payload ?? d;
+  const orderId     = payload?.groww_order_id;
+  const orderStatus = (payload?.order_status ?? '').toUpperCase();
+  const remark      = payload?.remark ?? '';
+
+  if (_isGrowwError(d, res.status)) {
     if (res.status === 401 || Number(d?.errorCode) === 401) {
       invalidateSession(userId);
     }
     throw new Error(_friendlyError(d, res.status, 'order'));
   }
 
-  const orderId = String(d.groww_order_id);
-  console.log(`[Groww] ✅ Order placed for user ${userId}: ${action} ${quantity}×${symbol} → orderId=${orderId}`);
-  return { orderId };
+  // Groww returns HTTP 200 / status SUCCESS even when the order itself is
+  // rejected by the risk engine (order_status: "FAILED", groww_order_id: null).
+  // Surface the remark directly so the user sees the real reason.
+  if (orderStatus === 'FAILED' || (!orderId && orderStatus !== '')) {
+    throw new Error(remark || 'Groww rejected the order. Please check your funds and try again.');
+  }
+
+  if (!orderId) {
+    throw new Error(_friendlyError(d, res.status, 'order'));
+  }
+
+  const finalOrderId = String(orderId);
+  console.log(`[Groww] ✅ Order placed for user ${userId}: ${action} ${quantity}×${symbol} → orderId=${finalOrderId}`);
+  return { orderId: finalOrderId };
 }
 
 // ── getOrderStatus ────────────────────────────────────────────────────────────
@@ -250,8 +267,8 @@ async function getOrderStatus(orderId, userId, creds) {
     })
   );
 
-  const o = res.data;
-  if (!o || _isGrowwError(o, res.status)) return null;
+  const o = res.data?.payload ?? res.data;
+  if (!o || _isGrowwError(res.data, res.status)) return null;
 
   const raw = (o.order_status ?? '').toUpperCase();
   const status =
