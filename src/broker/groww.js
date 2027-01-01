@@ -136,7 +136,8 @@ function _extractError(d, httpStatus) {
 
 function _isGrowwError(d, httpStatus) {
   if (httpStatus >= 400) return true;
-  if (d?.errorCode != null) return true;
+  // Only treat as error if errorCode is a 4xx/5xx number, not 0 or 200
+  if (d?.errorCode != null && Number(d.errorCode) >= 400) return true;
   if (d?.status === 'FAILURE') return true;
   return false;
 }
@@ -218,9 +219,9 @@ async function placeOrderForUser({
   );
 
   const d = res.data;
+  console.log(`[Groww] order response HTTP ${res.status}: ${JSON.stringify(d).slice(0, 300)}`);
   if (_isGrowwError(d, res.status) || !d?.groww_order_id) {
-    // On 401 — invalidate session so next order gets a fresh token
-    if (res.status === 401 || String(d?.errorCode) === '401') {
+    if (res.status === 401 || Number(d?.errorCode) === 401) {
       invalidateSession(userId);
     }
     throw new Error(_friendlyError(d, res.status, 'order'));
