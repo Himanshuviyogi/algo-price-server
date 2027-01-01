@@ -61,15 +61,11 @@ async function _generateToken(apiKey, apiSecret, agent = null) {
   });
 
   const d = res.data;
-  if (res.status === 401 || res.status === 403 || d?.status === 'FAILURE') {
-    throw new Error(_friendlyError(d, res.status, 'token'));
-  }
-  if (res.status >= 500) {
+  if (_isGrowwError(d, res.status)) {
     throw new Error(_friendlyError(d, res.status, 'token'));
   }
 
-  // Response is { token, expiry } at the top level (confirmed from official SDK source).
-  // The JSON schema doc incorrectly showed it nested under payload.
+  // Success shape: { token, expiry } or { payload: { token } }
   const token = d?.token ?? d?.payload?.token;
   if (!token) {
     throw new Error(`Groww returned no token. HTTP ${res.status} — ${JSON.stringify(d).slice(0, 300)}`);
@@ -114,13 +110,41 @@ async function getSessionForUser(userId, creds) {
   return { accessToken: session.accessToken, agent, egressIp };
 }
 
-// ── _friendlyError ────────────────────────────────────────────────────────────
+// ── _isError / _friendlyError ─────────────────────────────────────────────────
+// Groww API uses TWO error shapes depending on context:
+//   Auth/gateway errors:  { errorCode: 401, errorMessage: { message: "..." } }
+//   Business errors:      { status: "FAILURE", error: { code: "GA001", message: "..." } }
+// We normalise both so every caller sees a consistent code + message.
+
+function _extractError(d, httpStatus) {
+  // Shape 1: { errorCode, errorMessage: { message } }
+  if (d?.errorCode != null) {
+    const msg = typeof d.errorMessage === 'object'
+      ? (d.errorMessage?.message ?? JSON.stringify(d.errorMessage))
+      : String(d.errorMessage ?? '');
+    return { code: String(d.errorCode), message: msg };
+  }
+  // Shape 2: { status: "FAILURE", error: { code, message } }
+  if (d?.status === 'FAILURE' || d?.error) {
+    return {
+      code:    d?.error?.code    ?? String(httpStatus),
+      message: d?.error?.message ?? d?.remark ?? '',
+    };
+  }
+  return { code: String(httpStatus), message: '' };
+}
+
+function _isGrowwError(d, httpStatus) {
+  if (httpStatus >= 400) return true;
+  if (d?.errorCode != null) return true;
+  if (d?.status === 'FAILURE') return true;
+  return false;
+}
+
 // Maps Groww error codes and HTTP statuses to plain user-readable messages.
 function _friendlyError(d, httpStatus, context = 'order') {
-  const code    = d?.error?.code ?? d?.code ?? '';
-  const rawMsg  = d?.error?.message ?? d?.message ?? d?.remark ?? '';
+  const { code, message: rawMsg } = _extractError(d, httpStatus);
 
-  // Groww error code table
   const codeMap = {
     GA000: 'Groww is experiencing an issue right now. Please try again in a moment.',
     GA001: 'The order details are invalid. Please check the quantity, price, and symbol.',
@@ -130,11 +154,9 @@ function _friendlyError(d, httpStatus, context = 'order') {
     GA006: 'This order cannot be processed by Groww. It may be outside market hours or against exchange rules.',
     GA007: 'A duplicate order was detected. This order may have already been placed.',
   };
-
   if (codeMap[code]) return codeMap[code];
 
-  // HTTP-level fallbacks
-  if (httpStatus === 401 || httpStatus === 403) {
+  if (httpStatus === 401 || httpStatus === 403 || code === '401' || code === '403') {
     return context === 'token'
       ? 'Groww API key or secret is invalid. Please reconnect your Groww account.'
       : 'Groww session expired. The token will be refreshed on the next order.';
@@ -142,9 +164,8 @@ function _friendlyError(d, httpStatus, context = 'order') {
   if (httpStatus === 429) return 'Too many requests to Groww. Please wait a moment before trying again.';
   if (httpStatus >= 500)  return 'Groww servers are down. Please try again in a few minutes.';
 
-  // Fall back to Groww's own message if it's short and readable, else generic
   if (rawMsg && rawMsg.length < 120) return rawMsg;
-  return 'Order could not be placed on Groww. Please try again.';
+  return `Groww order failed [${code}]. Please try again.`;
 }
 
 function _mapProduct(p) {
@@ -197,7 +218,11 @@ async function placeOrderForUser({
   );
 
   const d = res.data;
-  if (res.status >= 400 || d?.status === 'FAILURE' || !d?.groww_order_id) {
+  if (_isGrowwError(d, res.status) || !d?.groww_order_id) {
+    // On 401 — invalidate session so next order gets a fresh token
+    if (res.status === 401 || String(d?.errorCode) === '401') {
+      invalidateSession(userId);
+    }
     throw new Error(_friendlyError(d, res.status, 'order'));
   }
 
@@ -225,7 +250,7 @@ async function getOrderStatus(orderId, userId, creds) {
   );
 
   const o = res.data;
-  if (!o || o.status === 'FAILURE') return null;
+  if (!o || _isGrowwError(o, res.status)) return null;
 
   const raw = (o.order_status ?? '').toUpperCase();
   const status =
