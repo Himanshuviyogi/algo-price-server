@@ -129,8 +129,9 @@ async function getSessionForUser(userId, creds, brokerData = null) {
     return { accessToken: cached.accessToken, agent: cached.agent ?? null };
   }
 
-  // Resolve proxy agent for this user
-  const agent = getProxyAgent(userId, brokerData);
+  // Resolve proxy agent for this user (await — getProxyAgent is async and
+  // returns a Promise; passing it on as httpsAgent breaks the login request)
+  const agent = await getProxyAgent(userId, brokerData);
 
   const session = await withProxyFallback(userId, agent, (ag) =>
     loginWithTotp(creds, ag)
