@@ -277,6 +277,19 @@ async function placeOrderForUser({
       `[Dhan] ❌ Order failed for user ${userId}: ` +
       `HTTP ${res.status} errorCode=${code} message=${msg}`
     );
+    // DH-911 = static IP not whitelisted. Must be checked BEFORE the
+    // 401/403 branch: Dhan returns DH-911 with an HTTP 4xx status, so the
+    // token-expiry branch would otherwise mislabel it as an expired token.
+    if (code === 'DH-911' || /invalid\s*ip|not\s*whitelisted/i.test(String(msg))) {
+      throw new Error(
+        `Dhan rejected the order: the calling IP is not whitelisted. ` +
+        `Dhan sees the IP your server's request actually leaves from — if only IPv6 ` +
+        `is whitelisted but the server calls over IPv4 (the default), it will never match. ` +
+        `Open http://<server>:3002/egress-check and whitelist BOTH the v4_egress and ` +
+        `v6_egress IPs shown there under Dhan → Profile → DhanHQ APIs → Static IP Setting. ` +
+        `(session thought egressIp=${sess.egressIp || 'server-default'})`
+      );
+    }
     // Token expired mid-session — invalidate cache and mark Firestore immediately
     if (res.status === 401 || res.status === 403) {
       invalidateSession(userId);
@@ -284,13 +297,6 @@ async function placeOrderForUser({
       throw new Error(
         'Dhan access token expired — please open the Dhan app, ' +
         'generate a new access token, and paste it in the broker setup screen'
-      );
-    }
-    // DH-911 = static IP not whitelisted
-    if (code === 'DH-911') {
-      throw new Error(
-        `Dhan rejected the order: IP ${sess.egressIp || '(server default)'} is not whitelisted. ` +
-        `Please whitelist your server IP in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
       );
     }
     throw new Error(`Dhan order rejected [${code}]: ${msg}`);

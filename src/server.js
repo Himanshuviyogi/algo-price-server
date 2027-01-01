@@ -194,7 +194,28 @@ app.get('/egress-check', async (req, res) => {
     kiteStatus(4),
     kiteStatus(6),
   ]);
-  res.json({ v4_egress: v4Egress, v6_egress: v6Egress, kite_v4: kiteV4, kite_v6: kiteV6 });
+  const dhanStatus = async (family) => {
+    try {
+      const r = await axios.get('https://api.dhan.co/v2/fundlimit', {
+        timeout: 12_000,
+        validateStatus: () => true,
+        httpsAgent: _famAgent(family),
+      });
+      return r.status; // any HTTP status = TCP+TLS succeeded on this family
+    } catch (e) {
+      return `ERR:${e.code ?? e.message}`.slice(0, 40);
+    }
+  };
+  const [dhanV4, dhanV6] = await Promise.all([dhanStatus(4), dhanStatus(6)]);
+  res.json({
+    v4_egress: v4Egress,
+    v6_egress: v6Egress,
+    kite_v4:   kiteV4,
+    kite_v6:   kiteV6,
+    dhan_v4:   dhanV4,
+    dhan_v6:   dhanV6,
+    note: 'Dhan Static IP whitelist must contain the address the call actually leaves from — whitelist BOTH egress IPs above.',
+  });
 });
 
 app.get('/prices', (req, res) => {
