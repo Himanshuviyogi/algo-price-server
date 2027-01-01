@@ -150,17 +150,26 @@ function invalidateSession(userId) {
 // Dhan has no login endpoint — the access token IS the bearer token.
 // We validate it by calling /fundlimit. A 401/403 means the token is expired
 // or invalid — caller must prompt the user to regenerate it from the Dhan app.
+// Build Dhan request headers. When dhanBase contains a literal IPv6 address
+// (resolved AAAA), CloudFront needs an explicit Host header to route to the
+// correct origin — without it the request is rejected with HTTP 403.
+function _dhanHeaders(accessToken, dhanBase) {
+  const h = {
+    'access-token': accessToken,
+    'Content-Type': 'application/json',
+    'Accept':       'application/json',
+  };
+  if (dhanBase !== DHAN_BASE) h['Host'] = DHAN_HOSTNAME;
+  return h;
+}
+
 async function loginWithCreds({ clientId, accessToken }, agent = null, dhanBase = DHAN_BASE) {
   if (!clientId || !accessToken) {
     throw new Error('Dhan credentials incomplete — client_id and access_token are required');
   }
   const res = await withProxyFallback(null, agent, (ag) =>
     axios.get(`${dhanBase}/fundlimit`, {
-      headers: {
-        'access-token': accessToken,
-        'Content-Type': 'application/json',
-        'Accept':       'application/json',
-      },
+      headers: _dhanHeaders(accessToken, dhanBase),
       timeout: 15_000,
       validateStatus: () => true,
       ...(ag && { httpsAgent: ag }),
@@ -272,11 +281,7 @@ async function placeOrderForUser({
   console.log(`[Dhan] Placing order for user ${userId}: ${action} ${quantity}x${symbol} securityId=${securityId} egressIp=${sess.egressIp || 'server-default'} base=${sess.dhanBase}`);
   const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(`${sess.dhanBase}/orders`, body, {
-      headers: {
-        'access-token': sess.accessToken,
-        'Content-Type': 'application/json',
-        'Accept':       'application/json',
-      },
+      headers: _dhanHeaders(sess.accessToken, sess.dhanBase),
       timeout: 15_000,
       validateStatus: () => true,
       ...(ag && { httpsAgent: ag }),
@@ -325,7 +330,7 @@ async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
   const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${sess.dhanBase}/orders/${orderId}`, {
-      headers: { 'access-token': sess.accessToken, 'Accept': 'application/json' },
+      headers: _dhanHeaders(sess.accessToken, sess.dhanBase),
       timeout: 10_000,
       validateStatus: () => true,
       ...(ag && { httpsAgent: ag }),

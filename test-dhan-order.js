@@ -140,17 +140,27 @@ async function main() {
     'access-token': accessToken,
     'Content-Type': 'application/json',
     'Accept':       'application/json',
+    'Host':         'api.dhan.co',   // required when URL contains a literal IP — CloudFront routes on Host
   };
 
   // ── 3. Egress check through the proxy ────────────────────────────────────
   console.log('\n[3] Egress check through proxy...');
   try {
-    const r = await axios.get('https://api64.ipify.org?format=json', {
+    // Use plain HTTP ipify — avoids SNI issues with HTTPS through IPv6-only proxy
+    const r = await axios.get('http://api.ipify.org?format=json', {
       httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
     });
     console.log(`    Proxy reports egress IP: ${JSON.stringify(r.data)}`);
   } catch (e) {
-    console.log(`    Egress check failed: ${e.message}`);
+    // Fall back to the dual-stack HTTPS variant
+    try {
+      const r2 = await axios.get('https://api64.ipify.org?format=json', {
+        httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
+      });
+      console.log(`    Proxy reports egress IP: ${JSON.stringify(r2.data)}`);
+    } catch (e2) {
+      console.log(`    Egress check failed: ${e2.message}`);
+    }
   }
 
   // ── 4. Resolve api.dhan.co to AAAA if proxy is IPv6-only ─────────────────
