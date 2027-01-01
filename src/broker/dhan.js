@@ -199,6 +199,9 @@ async function getSessionForUser(userId, creds) {
     return { accessToken: cached.accessToken, clientId: cached.clientId, agent: cached.agent, egressIp: cached.egressIp, dhanBase: cached.dhanBase };
   }
 
+  // Resolve egress IP first — needed to pick the right DNS record type
+  const egressIp = await getEgressIp(userId, null);
+
   const resolvedBase = await resolveHostForProxy(DHAN_HOSTNAME, egressIp);
   const dhanBase = resolvedBase ? `${resolvedBase}/v2` : DHAN_BASE;
   // When using a literal IPv6 URL, TLS SNI must still carry the real hostname —
