@@ -17,7 +17,53 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
+const dns    = require('dns');
+const https  = require('https');
 const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
+
+// ── IPv6-first direct agent ───────────────────────────────────────────────────
+// api.kite.trade is behind Cloudflare, which blocks many datacenter IPv4
+// egress ranges while leaving the same network's IPv6 egress unblocked.
+// Node otherwise picks whatever the resolver returns first, so on an
+// IPv4-only route every Kite call leaves via the blocked IPv4 address.
+// This agent resolves AAAA first and falls back to A when IPv6 is absent,
+// so Zerodha calls prefer the (working) IPv6 egress whenever it exists.
+// Scoped to Zerodha ONLY — Angel One order IPs are user-whitelisted and
+// must not silently change egress family.
+const _lookupV6First = (hostname, options, callback) => {
+  dns.lookup(hostname, { family: 6 }, (err6, address6, family6) => {
+    if (!err6 && address6) return callback(null, address6, family6);
+    dns.lookup(hostname, options, callback);
+  });
+};
+
+const _v6FirstAgent = new https.Agent({ keepAlive: true, lookup: _lookupV6First });
+
+/** Resolve the agent for a Kite call: user proxy if set, else IPv6-first direct. */
+const _kiteAgent = (proxyAgent) => proxyAgent ?? _v6FirstAgent;
+
+// ── Cloudflare block detection ────────────────────────────────────────────────
+// A Cloudflare/WAF IP block returns HTTP 403 with an HTML body and a cf-ray
+// header — NOT Zerodha's JSON TokenException shape. Distinguishing the two
+// stops us telling users to "log in again" when their server IP is blocked.
+function _isIpBlocked(res) {
+  if (!res) return false;
+  const htmlBody =
+    typeof res.data === 'string' ||
+    (res.headers?.['content-type'] ?? '').includes('text/html');
+  const cfRay = !!res.headers?.['cf-ray'];
+  return res.status === 403 && (htmlBody || cfRay);
+}
+
+function _blockedMessage(res) {
+  const raw = typeof res.data === 'string' ? res.data.slice(0, 200) : '';
+  return (
+    'Zerodha (Cloudflare) is blocking this server\'s IPv4 address. ' +
+    'Fix: enable IPv6 egress on the server, or assign this user a proxy ' +
+    'whose exit IP is not blocked, in the admin IP pool.' +
+    (raw ? ` (cf body: "${raw}")` : '')
+  );
+}
 
 const KITE_BASE   = 'https://api.kite.trade';
 const LOGIN_URL   = 'https://kite.zerodha.com/connect/login';
@@ -73,9 +119,13 @@ async function exchangeToken({ apiKey, apiSecret, requestToken }, userId = null)
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(ag && { httpsAgent: ag }),
+      httpsAgent: _kiteAgent(ag),
     })
   );
+
+  if (_isIpBlocked(res)) {
+    throw new Error(_blockedMessage(res));
+  }
 
   const d = res.data?.data ?? res.data;
   if (res.status >= 400 || !d?.access_token) {
@@ -191,14 +241,18 @@ async function placeOrderForUser({
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(ag && { httpsAgent: ag }),
+      httpsAgent: _kiteAgent(ag),
     })
   );
 
+  if (_isIpBlocked(res)) {
+    throw new Error(_blockedMessage(res));
+  }
+
   const d = res.data;
   if (res.status >= 400 || d?.status !== 'success' || !d?.data?.order_id) {
-    // Token expired
-    if (res.status === 403 || d?.error_type === 'TokenException') {
+    // Token expired — genuine Zerodha JSON TokenException (not a Cloudflare 403)
+    if ((res.status === 403 || res.status === 401) && d?.error_type === 'TokenException') {
       invalidateSession(userId);
       throw new Error('Zerodha session expired — please log in again from the app');
     }
@@ -231,9 +285,13 @@ async function getOrderStatus(orderId, userId, creds) {
       },
       timeout: 10_000,
       validateStatus: () => true,
-      ...(ag && { httpsAgent: ag }),
+      httpsAgent: _kiteAgent(ag),
     })
   );
+
+  if (_isIpBlocked(res)) {
+    throw new Error(_blockedMessage(res));
+  }
 
   const orders = res.data?.data ?? [];
   const o = Array.isArray(orders) ? orders[orders.length - 1] : orders;
