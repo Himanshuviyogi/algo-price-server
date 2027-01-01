@@ -1391,6 +1391,12 @@ app.post('/oauth/exchange/shoonya', async (req, res) => {
     const sh = require('./broker/shoonya');
     const keyPreview = `${String(d.app_key).slice(0, 4)}…(len=${String(d.app_key).length})`;
     console.log(`[OAuth/Shoonya] exchange for ${uid}: app_key=${keyPreview} code=${String(auth_code).slice(0, 6)}…`);
+    // Resolve the IP this call will egress from so we can include it in any
+    // INVALID_IP error — that tells the user exactly what to whitelist.
+    const { getEgressIp } = require('./broker/ipRouter');
+    const egressIp = await getEgressIp(uid, null).catch(() => process.env.SERVER_IP || '31.172.87.141');
+    console.log(`[OAuth/Shoonya] exchange for ${uid}: egress IP will be ${egressIp}`);
+
     let session;
     try {
       // GenAcsTok must egress from the IP whitelisted against this Client ID —
@@ -1398,8 +1404,12 @@ app.post('/oauth/exchange/shoonya', async (req, res) => {
       // server IP if the proxy is unreachable.
       session = await sh.exchangeToken({ appKey: d.app_key, secretCode: d.secret_code, authCode: auth_code }, uid);
     } catch (e) {
-      console.error(`[OAuth/Shoonya] Exchange failed for ${uid}: ${e.message}`);
-      return res.json({ success: false, error: e.message });
+      const isIpBlock = e.message.includes('INVALID_IP') || e.message.includes('Invalid Input');
+      const userMsg = isIpBlock
+        ? `IP not whitelisted at Shoonya — go to Profile → API Key Generation in your Shoonya account and add ${egressIp} as your Primary IP, then try connecting again.`
+        : e.message;
+      console.error(`[OAuth/Shoonya] Exchange failed for ${uid}: ${e.message} (egress: ${egressIp})`);
+      return res.json({ success: false, error: userMsg });
     }
     await snap.ref.update({
       is_connected:      true,
