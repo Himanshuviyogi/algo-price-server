@@ -196,41 +196,52 @@ async function getEgressIp(userId, brokerData) {
  * @param {Function}     fn      — async (agent: object|null) => axiosResponse
  */
 async function withProxyFallback(userId, agent, fn) {
-  let res;
   try {
-    res = await fn(agent);
-  } catch (err) {
-    // Network-level proxy errors AND application-level 502/407/503 thrown as errors
-    const isProxyErr =
-      err.code === 'ECONNREFUSED' ||
-      err.code === 'ECONNRESET'   ||
-      err.code === 'ETIMEDOUT'    ||
-      err.code === 'EADDRNOTAVAIL'||
-      err.response?.status === 407 ||
-      err.response?.status === 502 ||
-      err.response?.status === 503 ||
-      /502|bad gateway|host not found|connection failed/i.test(err.message);
+    const res = await fn(agent);
 
-    if (agent && isProxyErr) {
-      console.error(
-        `[IpRouter] ⚠️  Proxy error for user ${userId} (${err.code ?? err.message?.slice(0, 60)}) — ` +
-        `falling back to direct connection.`
+    // HTTP-level proxy rejection — proxy returns 502/407/503 without throwing
+    if (agent && res?.status && (res.status === 502 || res.status === 407 || res.status === 503)) {
+      throw new Error(
+        `Proxy returned HTTP ${res.status} for user ${userId}. ` +
+        `The assigned proxy cannot reach this broker endpoint. ` +
+        `Please contact support to update your assigned IP.`
       );
-      return await fn(null);
     }
+
+    return res;
+  } catch (err) {
+    // If user has an assigned proxy — NEVER fall back to direct.
+    // Failing loudly is safer than silently routing from the wrong IP,
+    // which could hit the broker's IP whitelist and get rejected anyway.
+    if (agent) {
+      // Re-wrap with a clearer message so the user/admin knows exactly what happened
+      const isProxyErr =
+        err.code === 'ECONNREFUSED' ||
+        err.code === 'ECONNRESET'   ||
+        err.code === 'ETIMEDOUT'    ||
+        err.code === 'EADDRNOTAVAIL'||
+        err.response?.status === 407 ||
+        err.response?.status === 502 ||
+        err.response?.status === 503 ||
+        /502|bad gateway|host not found|connection failed/i.test(err.message);
+
+      if (isProxyErr) {
+        console.error(
+          `[IpRouter] ❌ Proxy unreachable for user ${userId} (${err.code ?? err.message?.slice(0, 80)}) — ` +
+          `NOT falling back to direct. User must use their assigned proxy IP.`
+        );
+        throw new Error(
+          `Your assigned proxy IP is unreachable for this broker. ` +
+          `Please contact support. (${err.code ?? 'proxy error'})`
+        );
+      }
+
+      throw err;
+    }
+
+    // No proxy assigned — direct connection, just rethrow
     throw err;
   }
-
-  // HTTP-level proxy rejection — proxy returns 502/407 without throwing
-  if (agent && res?.status && (res.status === 502 || res.status === 407 || res.status === 503)) {
-    console.error(
-      `[IpRouter] ⚠️  Proxy returned HTTP ${res.status} for user ${userId} — ` +
-      `falling back to direct connection.`
-    );
-    return await fn(null);
-  }
-
-  return res;
 }
 
 /**
