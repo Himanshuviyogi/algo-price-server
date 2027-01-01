@@ -762,20 +762,35 @@ async function placeOrder({
 
       console.log(`[OrderExecutor] ✅ ${brokerId} order placed for user ${userId}: ${action} ${quantity}×${symbol} — orderId=${result.orderId} firestoreId=${firestoreOrderId}`);
 
-      setTimeout(async () => {
+      // Deferred status sync — retries up to 3 times with increasing delays
+      // so async rejections (exchange processing) are always captured.
+      const _syncWithRetry = async (attempt = 1) => {
         try {
           const finalStatus = await adapter.getOrderStatus(result.orderId, userId, creds);
-          if (!finalStatus) return;
+          if (!finalStatus) {
+            // No status yet — retry if attempts remain
+            if (attempt < 3) {
+              setTimeout(() => _syncWithRetry(attempt + 1), attempt * 5_000);
+            } else {
+              console.warn(`[OrderExecutor] ${brokerId} deferred sync: no status after ${attempt} attempts for ${result.orderId}`);
+            }
+            return;
+          }
+          // Only update if status changed from current
+          const current = (await orderRef.get()).data()?.status;
+          if (current === finalStatus.status) return;
           const update = { status: finalStatus.status, updated_at: admin.firestore.Timestamp.fromDate(new Date()) };
           if (finalStatus.filledQty)       update.filled_qty        = finalStatus.filledQty;
           if (finalStatus.avgPrice)        update.avg_price         = finalStatus.avgPrice;
           if (finalStatus.rejectionReason) update.rejection_reason  = finalStatus.rejectionReason;
           await orderRef.update(update);
-          console.log(`[OrderExecutor] ✅ ${brokerId} deferred status sync: ${result.orderId} → ${finalStatus.status}`);
+          console.log(`[OrderExecutor] ✅ ${brokerId} deferred status sync (attempt ${attempt}): ${result.orderId} → ${finalStatus.status}`);
         } catch (e) {
-          console.warn(`[OrderExecutor] ${brokerId} deferred sync failed for ${result.orderId}: ${e.message}`);
+          console.warn(`[OrderExecutor] ${brokerId} deferred sync failed (attempt ${attempt}) for ${result.orderId}: ${e.message}`);
+          if (attempt < 3) setTimeout(() => _syncWithRetry(attempt + 1), attempt * 5_000);
         }
-      }, 4_000);
+      };
+      setTimeout(() => _syncWithRetry(1), 4_000);
 
       return { success: true, angelOrderId: result.orderId, firestoreOrderId, broker: brokerId };
     }
