@@ -124,7 +124,17 @@ function _getAgent(proxyUrl, sni = null) {
 
   const agent = proxyUrl.startsWith('socks')
     ? new SocksProxyAgent(proxyUrl)
-    : new HttpsProxyAgent(proxyUrl, sni ? { servername: sni } : {});
+    : new HttpsProxyAgent(proxyUrl);
+
+  // Force SNI on every known property path across https-proxy-agent versions.
+  // When the URL contains a literal IPv6 address there is no hostname for the
+  // library to derive SNI from — the server returns SSL alert 40 without this.
+  if (sni && !(agent instanceof SocksProxyAgent)) {
+    if (agent.connectOpts) agent.connectOpts.servername = sni;
+    if (agent.options)     agent.options.servername     = sni;
+    if (agent.proxy)       agent.proxy.servername       = sni;
+    agent.servername = sni;
+  }
 
   _agentCache.set(cacheKey, agent);
   const safe = proxyUrl.replace(/:([^:@]+)@/, ':***@');

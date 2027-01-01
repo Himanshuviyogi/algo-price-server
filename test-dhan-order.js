@@ -67,10 +67,19 @@ function buildProxyUrl({ protocol = 'http', username, password, host, port }) {
 }
 
 function makeAgent(proxyUrl, sniHostname = null) {
-  const opts = sniHostname ? { servername: sniHostname } : {};
-  return proxyUrl.startsWith('socks')
+  const agent = proxyUrl.startsWith('socks')
     ? new SocksProxyAgent(proxyUrl)
-    : new HttpsProxyAgent(proxyUrl, opts);
+    : new HttpsProxyAgent(proxyUrl);
+  // Force SNI hostname on every known property path across https-proxy-agent versions.
+  // When the URL contains a literal IP the agent has no hostname to derive SNI from,
+  // so TLS alert 40 fires. Setting servername here overrides that in all versions.
+  if (sniHostname && !(agent instanceof SocksProxyAgent)) {
+    if (agent.connectOpts)  agent.connectOpts.servername  = sniHostname;
+    if (agent.options)      agent.options.servername      = sniHostname;
+    if (agent.proxy)        agent.proxy.servername        = sniHostname;
+    agent.servername = sniHostname; // direct property fallback
+  }
+  return agent;
 }
 
 async function resolveAAAA(hostname) {
