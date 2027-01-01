@@ -66,10 +66,11 @@ function buildProxyUrl({ protocol = 'http', username, password, host, port }) {
   return `${protocol}://${enc(username)}:${enc(password)}@${hostPart}:${port}`;
 }
 
-function makeAgent(proxyUrl) {
+function makeAgent(proxyUrl, sniHostname = null) {
+  const opts = sniHostname ? { servername: sniHostname } : {};
   return proxyUrl.startsWith('socks')
     ? new SocksProxyAgent(proxyUrl)
-    : new HttpsProxyAgent(proxyUrl);
+    : new HttpsProxyAgent(proxyUrl, opts);
 }
 
 async function resolveAAAA(hostname) {
@@ -113,7 +114,7 @@ async function main() {
   }
 
   const proxyUrl = buildProxyUrl(proxy);
-  const agent    = makeAgent(proxyUrl);
+  const agent    = makeAgent(proxyUrl, 'api.dhan.co');
 
   // ── 2. Dhan credentials ───────────────────────────────────────────────────
   const bSnap = await db.collection('users').doc(USER_ID)

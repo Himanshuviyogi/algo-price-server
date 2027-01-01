@@ -23,7 +23,7 @@
 const axios  = require('axios');
 const crypto = require('crypto');
 const admin  = require('firebase-admin');
-const { getProxyAgent, getEgressIp, withProxyFallback, resolveHostForProxy } = require('./ipRouter');
+const { getProxyAgent, getProxyAgentWithSni, getEgressIp, withProxyFallback, resolveHostForProxy } = require('./ipRouter');
 
 const DHAN_BASE      = 'https://api.dhan.co/v2';
 const DHAN_HOSTNAME  = 'api.dhan.co';
@@ -190,15 +190,13 @@ async function getSessionForUser(userId, creds) {
     return { accessToken: cached.accessToken, clientId: cached.clientId, agent: cached.agent, egressIp: cached.egressIp, dhanBase: cached.dhanBase };
   }
 
-  const agent    = await getProxyAgent(userId, null);
-  const egressIp = await getEgressIp(userId, null);
-
-  // When the assigned proxy has IPv6-only outbound, resolve api.dhan.co to its
-  // AAAA record so the proxy receives a literal IPv6 in the CONNECT request.
-  // Without this, Node may resolve to an A record and the IPv6-only proxy
-  // returns "Host Not Found" — Dhan never sees the call at all.
   const resolvedBase = await resolveHostForProxy(DHAN_HOSTNAME, egressIp);
   const dhanBase = resolvedBase ? `${resolvedBase}/v2` : DHAN_BASE;
+  // When using a literal IPv6 URL, TLS SNI must still carry the real hostname —
+  // without it Dhan's server returns SSL alert 40 (handshake failure).
+  const agent = resolvedBase
+    ? await getProxyAgentWithSni(userId, null, DHAN_HOSTNAME)
+    : await getProxyAgent(userId, null);
 
   let session;
   try {

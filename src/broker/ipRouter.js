@@ -117,21 +117,20 @@ function _buildProxyUrl({ host, port, user, pass, protocol }) {
 
 const _agentCache = new Map(); // proxyUrl → agent instance
 
-function _getAgent(proxyUrl) {
+function _getAgent(proxyUrl, sni = null) {
   if (!proxyUrl) return null;
-  if (_agentCache.has(proxyUrl)) return _agentCache.get(proxyUrl);
+  const cacheKey = sni ? `${proxyUrl}|sni:${sni}` : proxyUrl;
+  if (_agentCache.has(cacheKey)) return _agentCache.get(cacheKey);
 
   const agent = proxyUrl.startsWith('socks')
     ? new SocksProxyAgent(proxyUrl)
-    : new HttpsProxyAgent(proxyUrl);
+    : new HttpsProxyAgent(proxyUrl, sni ? { servername: sni } : {});
 
-  _agentCache.set(proxyUrl, agent);
+  _agentCache.set(cacheKey, agent);
   const safe = proxyUrl.replace(/:([^:@]+)@/, ':***@');
-  console.log(`[IpRouter] 🔀 Proxy agent created: ${safe}`);
+  console.log(`[IpRouter] 🔀 Proxy agent created: ${safe}${sni ? ` sni=${sni}` : ''}`);
   return agent;
-}
-
-// ── Resolve proxy config for a user ──────────────────────────────────────────
+}// ── Resolve proxy config for a user ──────────────────────────────────────────
 // Priority:
 //   1. Proxy fields on the user's Firestore doc (written by admin when assigning IP)
 //   2. Per-user proxy on the broker doc (proxy_host etc.)
@@ -187,6 +186,23 @@ async function getProxyAgent(userId, brokerData) {
   const config = _resolveConfig(brokerData, userData);
   if (!config) return null;
   return _getAgent(_buildProxyUrl(config));
+}
+
+/**
+ * Same as getProxyAgent but sets TLS SNI to `sniHostname`.
+ * Use this when the request URL contains a literal IP (e.g. a resolved AAAA)
+ * instead of the real hostname — without SNI the server returns SSL alert 40.
+ */
+async function getProxyAgentWithSni(userId, brokerData, sniHostname) {
+  if (!userId || userId === '__owner_test__') {
+    const def = _platformDefaults();
+    if (!def) return null;
+    return _getAgent(_buildProxyUrl(def), sniHostname);
+  }
+  const userData = await _getUserProxyData(userId);
+  const config = _resolveConfig(brokerData, userData);
+  if (!config) return null;
+  return _getAgent(_buildProxyUrl(config), sniHostname);
 }
 
 /**
@@ -328,6 +344,7 @@ async function resolveHostForProxy(hostname, egressIp) {
 
 module.exports = {
   getProxyAgent,
+  getProxyAgentWithSni,
   getEgressIp,
   withProxyFallback,
   resolveHostForProxy,
