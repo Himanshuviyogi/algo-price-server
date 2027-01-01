@@ -1336,9 +1336,11 @@ app.post('/broker/verify/mstock', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ── POST /broker/verify/shoonya ───────────────────────────────────────────────
-// Shoonya now uses OAuth — this endpoint just validates that app_key + secret_code
-// are saved and returns the OAuth login URL for the WebView to open.
+// ── POST /broker/verify/shoonya ──────────────────────────────────────────────
+// Shoonya now uses OAuth — validates credentials and returns the login URL
+// using the correct domain for the user's registered IP version:
+//   IPv4 egress → api.shoonya.com
+//   IPv6 egress → trade.shoonya.com  (Shoonya's documented requirement)
 app.post('/broker/verify/shoonya', async (req, res) => {
   try {
     const idToken = (req.headers.authorization || '').replace('Bearer ', '');
@@ -1351,18 +1353,19 @@ app.post('/broker/verify/shoonya', async (req, res) => {
     const d = snap.data();
     if (!d.app_key || !d.secret_code)
       return res.status(400).json({ success: false, error: 'app_key and secret_code are required' });
-    // If token already exists and not expired, mark connected
+    const { getEgressIp } = require('./broker/ipRouter');
+    const egressIp  = await getEgressIp(uid, null).catch(() => process.env.SERVER_IP || '31.172.87.141');
+    const ipVersion = String(egressIp ?? '').includes(':') ? 'ipv6' : 'ipv4';
     if (d.susertoken && (d.token_expires_at ?? 0) > Date.now()) {
       await snap.ref.update({ is_connected: true, last_verified_at: admin.firestore.FieldValue.serverTimestamp() });
       return res.json({ success: true });
     }
-    // No valid token yet — signal OAuth login required
     const sh = require('./broker/shoonya');
-    const loginUrl = sh.buildLoginUrl({ appKey: d.app_key, uid });
+    const loginUrl = sh.buildLoginUrl({ appKey: d.app_key, uid, ipVersion });
+    console.log(`[OAuth/Shoonya] verify for ${uid}: ipVersion=${ipVersion} egressIp=${egressIp} loginUrl=${loginUrl}`);
     res.json({ success: false, requires_oauth: true, loginUrl, error: 'Shoonya OAuth login required' });
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 // ── GET /oauth/login/shoonya?uid= ─────────────────────────────────────────────
 app.get('/oauth/login/shoonya', async (req, res) => {
   try {
@@ -1372,14 +1375,17 @@ app.get('/oauth/login/shoonya', async (req, res) => {
     if (!snap.exists) return res.status(404).json({ error: 'Shoonya credentials not saved' });
     const d = snap.data();
     if (!d.app_key) return res.status(400).json({ error: 'app_key not saved' });
+    const { getEgressIp } = require('./broker/ipRouter');
+    const egressIp  = await getEgressIp(uid, null).catch(() => process.env.SERVER_IP || '31.172.87.141');
+    const ipVersion = String(egressIp ?? '').includes(':') ? 'ipv6' : 'ipv4';
     const sh = require('./broker/shoonya');
-    const loginUrl = sh.buildLoginUrl({ appKey: d.app_key, uid });
+    const loginUrl = sh.buildLoginUrl({ appKey: d.app_key, uid, ipVersion });
+    console.log(`[OAuth/Shoonya] login for ${uid}: ipVersion=${ipVersion} egressIp=${egressIp}`);
     res.json({ loginUrl });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-
 // ── POST /oauth/exchange/shoonya ──────────────────────────────────────────────
-// Called by the app after WebView captures ?code=&state= from the redirect.
+// Called by the app after the WebView captures ?code= from the redirect.
 app.post('/oauth/exchange/shoonya', async (req, res) => {
   try {
     const { uid, auth_code } = req.body;
@@ -1388,45 +1394,43 @@ app.post('/oauth/exchange/shoonya', async (req, res) => {
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Shoonya credentials not saved' });
     const d = snap.data();
     if (!d.app_key || !d.secret_code) return res.status(400).json({ success: false, error: 'app_key and secret_code required' });
-    const sh = require('./broker/shoonya');
-    const keyPreview = `${String(d.app_key).slice(0, 4)}…(len=${String(d.app_key).length})`;
-    console.log(`[OAuth/Shoonya] exchange for ${uid}: app_key=${keyPreview} code=${String(auth_code).slice(0, 6)}…`);
-    // Resolve the IP this call will egress from so we can include it in any
-    // INVALID_IP error — that tells the user exactly what to whitelist.
     const { getEgressIp } = require('./broker/ipRouter');
-    const egressIp = await getEgressIp(uid, null).catch(() => process.env.SERVER_IP || '31.172.87.141');
-    console.log(`[OAuth/Shoonya] exchange for ${uid}: egress IP will be ${egressIp}`);
-
+    const egressIp  = await getEgressIp(uid, null).catch(() => process.env.SERVER_IP || '31.172.87.141');
+    const ipVersion = String(egressIp ?? '').includes(':') ? 'ipv6' : 'ipv4';
+    const keyPreview = `${String(d.app_key).slice(0, 4)}…(len=${String(d.app_key).length})`;
+    console.log(`[OAuth/Shoonya] exchange for ${uid}: app_key=${keyPreview} code=${String(auth_code).slice(0, 6)}… ipVersion=${ipVersion} egressIp=${egressIp}`);
+    const sh = require('./broker/shoonya');
     let session;
     try {
-      // GenAcsTok must egress from the IP whitelisted against this Client ID —
-      // route the call through the user's assigned proxy, falling back to the
-      // server IP if the proxy is unreachable.
-      session = await sh.exchangeToken({ appKey: d.app_key, secretCode: d.secret_code, authCode: auth_code }, uid);
+      session = await sh.exchangeToken(
+        { appKey: d.app_key, secretCode: d.secret_code, authCode: auth_code, ipVersion }, uid
+      );
     } catch (e) {
       const isIpBlock = e.message.includes('INVALID_IP') || e.message.includes('Invalid Input');
+      const domainNote = ipVersion === 'ipv6'
+        ? ' (IPv6 users must use trade.shoonya.com — ensure the IP shown is the correct IPv6 address)'
+        : ' (IPv4 users must use api.shoonya.com)';
       const userMsg = isIpBlock
-        ? `IP not whitelisted at Shoonya — go to Profile → API Key Generation in your Shoonya account and add ${egressIp} as your Primary IP, then try connecting again.`
+        ? `IP not whitelisted at Shoonya — open Profile → API Key Generation and add ${egressIp} as Primary IP${domainNote}, then try connecting again.`
         : e.message;
       console.error(`[OAuth/Shoonya] Exchange failed for ${uid}: ${e.message} (egress: ${egressIp})`);
       return res.json({ success: false, error: userMsg });
     }
     await snap.ref.update({
-      is_connected:      true,
+      is_connected:        true,
       disconnected_reason: null,
-      susertoken:        session.susertoken,
-      user_id:           session.userId ?? d.user_id ?? '',
-      token_expires_at:  Date.now() + 24 * 60 * 60 * 1000,
-      last_verified_at:  admin.firestore.FieldValue.serverTimestamp(),
+      susertoken:          session.susertoken,
+      user_id:             session.userId ?? d.user_id ?? '',
+      ip_version:          ipVersion,
+      token_expires_at:    Date.now() + 24 * 60 * 60 * 1000,
+      last_verified_at:    admin.firestore.FieldValue.serverTimestamp(),
     });
-    console.log(`[OAuth/Shoonya] ✅ Token saved for ${uid}`);
+    console.log(`[OAuth/Shoonya] ✅ Token saved for ${uid} (ipVersion=${ipVersion})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 // ── GET /oauth/callback/shoonya ───────────────────────────────────────────────
-// Browser fallback for users whose registered redirect URL is the server
-// callback instead of the localhost URL the WebView intercepts. The mobile
-// WebView normally intercepts the redirect before it reaches the server.
+// Browser fallback — fires when the registered redirect URL points at the server.
 app.get('/oauth/callback/shoonya', async (req, res) => {
   const { code, state: stateUid, client_id: clientId } = req.query;
   if (!code) {
@@ -1439,8 +1443,6 @@ app.get('/oauth/callback/shoonya', async (req, res) => {
       const s = await admin.firestore().collection('users').doc(stateUid).collection('broker_connections').doc('shoonya').get();
       if (s.exists) snap = s;
     }
-    // Shoonya's authorize URL carries no state param, so when the uid is
-    // unknown find the connection whose app_key issued this code.
     if (!snap && clientId) {
       const group = await admin.firestore().collectionGroup('broker_connections').get();
       snap = group.docs.find(d => d.id === 'shoonya' && d.data()?.app_key === clientId) ?? null;
@@ -1449,30 +1451,33 @@ app.get('/oauth/callback/shoonya', async (req, res) => {
       return res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=credentials_not_found`);
     }
     const uid = snap.ref.path.split('/')[1];
-    const d = snap.data();
+    const d   = snap.data();
     if (!d.app_key || !d.secret_code) {
       return res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=app_key_and_secret_required`);
     }
+    const { getEgressIp } = require('./broker/ipRouter');
+    const egressIp  = await getEgressIp(uid, null).catch(() => process.env.SERVER_IP || '31.172.87.141');
+    const ipVersion = String(egressIp ?? '').includes(':') ? 'ipv6' : 'ipv4';
     const sh = require('./broker/shoonya');
     const session = await sh.exchangeToken(
-      { appKey: d.app_key, secretCode: d.secret_code, authCode: code }, uid
+      { appKey: d.app_key, secretCode: d.secret_code, authCode: code, ipVersion }, uid
     );
     await snap.ref.update({
-      is_connected:      true,
+      is_connected:        true,
       disconnected_reason: null,
-      susertoken:        session.susertoken,
-      user_id:           session.userId ?? d.user_id ?? '',
-      token_expires_at:  Date.now() + 24 * 60 * 60 * 1000,
-      last_verified_at:  admin.firestore.FieldValue.serverTimestamp(),
+      susertoken:          session.susertoken,
+      user_id:             session.userId ?? d.user_id ?? '',
+      ip_version:          ipVersion,
+      token_expires_at:    Date.now() + 24 * 60 * 60 * 1000,
+      last_verified_at:    admin.firestore.FieldValue.serverTimestamp(),
     });
-    console.log(`[OAuth/Shoonya] ✅ Token saved via browser callback for ${uid}`);
+    console.log(`[OAuth/Shoonya] ✅ Token saved via browser callback for ${uid} (ipVersion=${ipVersion})`);
     res.redirect(`${OAUTH_SUCCESS_URL}?broker=shoonya&uid=${uid}`);
   } catch (err) {
     console.error('[OAuth/Shoonya] Callback error:', err.message);
     res.redirect(`${config.server.publicUrl}/oauth/error?broker=shoonya&reason=${encodeURIComponent(err.message)}`);
   }
 });
-
 // ── OAuth login URL endpoints ─────────────────────────────────────────────────
 // GET /oauth/login/zerodha?uid={uid}  — returns { loginUrl }
 // GET /oauth/login/fyers?uid={uid}    — returns { loginUrl }

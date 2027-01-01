@@ -1,30 +1,53 @@
 /**
  * shoonya.js — Shoonya (Finvasia) broker adapter
  * ─────────────────────────────────────────────────
- * Auth: OAuth 2.0 (new API — TOTP direct login no longer supported)
+ * Auth: OAuth 2.0 (TOTP direct login no longer supported)
  *
  * Flow:
- *   1. User opens: https://api.shoonya.com/OAuthlogin/authorize/oauth?client_id=<app_key>&state=<uid>
- *   2. Shoonya redirects to registered redirect_uri with ?code=<auth_code>&state=<uid>
+ *   1. User opens: https://<domain>/OAuthlogin/authorize/oauth?client_id=<app_key>
+ *      domain = api.shoonya.com  (IPv4 egress)
+ *      domain = trade.shoonya.com (IPv6 egress)
+ *   2. Shoonya redirects to the registered redirect URL with ?code=<auth_code>
  *   3. Server exchanges: POST /NorenWClientAPI/GenAcsTok
  *      jData = { code: auth_code, checksum: SHA256(app_key + secret_code + auth_code) }
  *   4. Store susertoken for all subsequent requests
  *
- * Subsequent requests:
- *   POST with jData=<json>&jKey=NORENAPI  (unchanged from old API)
- *   susertoken included in jData payload
+ * ⚠️  Shoonya routes ALL calls (login, GenAcsTok, orders) through a DIFFERENT
+ *     domain depending on the IP version the user whitelisted:
+ *       IPv4 → api.shoonya.com
+ *       IPv6 → trade.shoonya.com
+ *     Using the wrong domain with a whitelisted IPv6 address returns INVALID_IP.
  *
- * Firestore fields: app_key, secret_code, user_id, susertoken, token_expires_at
+ * Firestore fields: app_key, secret_code, user_id, susertoken,
+ *                   token_expires_at, ip_version ('ipv4' | 'ipv6')
  */
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback, resolveHostForProxy } = require('./ipRouter');
 
-const SH_BASE     = 'https://api.shoonya.com/NorenWClientAPI';
-const SH_ORDER    = `${SH_BASE}/PlaceOrder`;
-const SH_HIST     = `${SH_BASE}/SingleOrdHist`;
-const OAUTH_URL   = 'https://api.shoonya.com/OAuthlogin/authorize/oauth';
+// ── Domain selection ──────────────────────────────────────────────────────────
+// Shoonya uses api.shoonya.com for IPv4 clients and trade.shoonya.com for
+// IPv6 clients. The choice is locked to the IP version the user registered.
+const SH_DOMAIN_V4  = 'api.shoonya.com';
+const SH_DOMAIN_V6  = 'trade.shoonya.com';
+
+function _domain(ipVersion) {
+  return (ipVersion === 'ipv6') ? SH_DOMAIN_V6 : SH_DOMAIN_V4;
+}
+
+function _base(ipVersion) {
+  return `https://${_domain(ipVersion)}/NorenWClientAPI`;
+}
+
+function _oauthUrl(ipVersion) {
+  return `https://${_domain(ipVersion)}/OAuthlogin/authorize/oauth`;
+}
+
+// Detect IPv6 from egress IP string (contains ':')
+function _detectIpVersion(egressIp) {
+  return String(egressIp ?? '').includes(':') ? 'ipv6' : 'ipv4';
+}
 
 // Token valid 24 hours from issue
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
@@ -39,8 +62,7 @@ const _fp = (c) =>
 
 function invalidateSession(userId) { _sessionCache.delete(userId); }
 
-// All Shoonya endpoints use Content-Type: text/plain with raw jData=<json>
-// Auth token goes in Authorization: Bearer header (new OAuth API)
+// All Shoonya endpoints: Content-Type text/plain, jData=<json> body
 function _jbody(obj) {
   return `jData=${JSON.stringify(obj)}`;
 }
@@ -58,21 +80,17 @@ function _tokenExpiresAt() {
 }
 
 // ── buildLoginUrl ─────────────────────────────────────────────────────────────
-// Shoonya's authorize endpoint takes ONLY client_id — there is no redirect_uri
-// and no state parameter (see /api-documentation/manual-authentication-oauth).
-// After the user logs in, Shoonya redirects to the redirect URL registered
-// against their Client ID with ?code=<auth_code> appended. The WebView in the
-// app intercepts that redirect before any request is made; the server callback
-// route /oauth/callback/shoonya exists as the registered-URL fallback.
-function buildLoginUrl({ appKey, uid }) {
-  void uid; // accepted for signature parity with the other broker adapters
-  return `${OAUTH_URL}?client_id=${encodeURIComponent(appKey)}`;
+// Shoonya's authorize endpoint takes only client_id — no redirect_uri or state.
+// The domain must match the IP version the user registered.
+function buildLoginUrl({ appKey, uid, ipVersion = 'ipv4' }) {
+  void uid;
+  return `${_oauthUrl(ipVersion)}?client_id=${encodeURIComponent(appKey)}`;
 }
 
 // ── exchangeToken ─────────────────────────────────────────────────────────────
-// POST /NorenWClientAPI/GenAcsTok — must egress from the IP whitelisted against
-// the user's Client ID, so this runs through their assigned proxy when present.
-async function exchangeToken({ appKey, secretCode, authCode }, userId = null, agent = null) {
+// POST /NorenWClientAPI/GenAcsTok — must egress from the whitelisted IP.
+// Uses the correct domain for the user's IP version; resolves to AAAA when IPv6.
+async function exchangeToken({ appKey, secretCode, authCode, ipVersion = 'ipv4' }, userId = null, agent = null) {
   if (!appKey || !secretCode || !authCode) {
     throw new Error('Shoonya: appKey, secretCode and authCode are required');
   }
@@ -82,12 +100,33 @@ async function exchangeToken({ appKey, secretCode, authCode }, userId = null, ag
     .digest('hex');
 
   const proxyAgent = agent ?? (userId ? await getProxyAgent(userId, null) : null);
+  const egressIp   = userId ? await getEgressIp(userId, null) : null;
+  const version    = ipVersion || _detectIpVersion(egressIp);
+  const hostname   = _domain(version);
+
+  // For IPv6 egress, resolve the hostname to its AAAA record so the proxy
+  // sends a literal IPv6 address in the CONNECT tunnel — hostname alone
+  // may resolve to an A record the IPv6-only proxy cannot reach.
+  const ipv6Base = (version === 'ipv6')
+    ? await resolveHostForProxy(hostname, egressIp)
+    : null;
+  const url = ipv6Base
+    ? `${ipv6Base}/NorenWClientAPI/GenAcsTok`
+    : `${_base(version)}/GenAcsTok`;
+
+  console.log(`[Shoonya] exchangeToken → ${url} (ipVersion=${version} egress=${egressIp ?? 'direct'})`);
+
   const res = await withProxyFallback(userId, proxyAgent, (ag) =>
     axios.post(
-      `${SH_BASE}/GenAcsTok`,
+      url,
       `jData=${JSON.stringify({ code: authCode, checksum })}`,
       {
-        headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
+        headers: {
+          'Content-Type': 'text/plain',
+          'Accept':       'application/json',
+          // When hitting a literal IP the proxy needs the real hostname for SNI
+          ...(ipv6Base ? { 'Host': hostname } : {}),
+        },
         timeout: 15_000,
         validateStatus: () => true,
         ...(ag && { httpsAgent: ag }),
@@ -101,7 +140,7 @@ async function exchangeToken({ appKey, secretCode, authCode }, userId = null, ag
     throw new Error(`Shoonya token exchange failed: ${msg}`);
   }
 
-  return { susertoken: d.susertoken, userId: d.uid ?? d.actid ?? null };
+  return { susertoken: d.susertoken, userId: d.uid ?? d.actid ?? null, ipVersion: version };
 }
 
 // ── getSessionForUser ─────────────────────────────────────────────────────────
@@ -118,11 +157,12 @@ async function getSessionForUser(userId, creds) {
   const fp     = _fp(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.fp === fp) {
-    return { susertoken: cached.susertoken, userId: cached.userId, agent: cached.agent, egressIp: cached.egressIp };
+    return { susertoken: cached.susertoken, userId: cached.userId, agent: cached.agent, egressIp: cached.egressIp, ipVersion: cached.ipVersion };
   }
 
   const agent    = await getProxyAgent(userId, null);
   const egressIp = await getEgressIp(userId, null);
+  const ipVersion = creds.ipVersion || _detectIpVersion(egressIp);
 
   _sessionCache.set(userId, {
     susertoken: creds.susertoken,
@@ -130,10 +170,35 @@ async function getSessionForUser(userId, creds) {
     fp,
     agent,
     egressIp,
+    ipVersion,
     expiresAt:  creds.tokenExpiresAt,
   });
 
-  return { susertoken: creds.susertoken, userId: creds.userId, agent, egressIp };
+  return { susertoken: creds.susertoken, userId: creds.userId, agent, egressIp, ipVersion };
+}
+
+// ── _shoonyaPost ──────────────────────────────────────────────────────────────
+// Central axios POST helper — resolves to IPv6 URL when needed and sets the
+// Host header for SNI, identical to the pattern used in dhan.js / upstox.js.
+async function _shoonyaPost(path, body, susertoken, sess) {
+  const { agent, egressIp, ipVersion } = sess;
+  const hostname = _domain(ipVersion);
+  const ipv6Base = (ipVersion === 'ipv6')
+    ? await resolveHostForProxy(hostname, egressIp)
+    : null;
+  const url = ipv6Base ? `${ipv6Base}${path}` : `https://${hostname}${path}`;
+
+  return withProxyFallback(sess.userId ?? 'unknown', agent, (ag) =>
+    axios.post(url, body, {
+      headers: {
+        ..._authHeaders(susertoken),
+        ...(ipv6Base ? { 'Host': hostname } : {}),
+      },
+      timeout: 15_000,
+      validateStatus: () => true,
+      ...(ag && { httpsAgent: ag }),
+    })
+  );
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -155,34 +220,27 @@ async function placeOrderForUser({
   const sess = await getSessionForUser(userId, creds);
 
   // Shoonya NSE equity symbols require '-EQ' suffix (e.g. SBIN → SBIN-EQ)
-  const sym = symbol.toUpperCase();
+  const sym  = symbol.toUpperCase();
   const tsym = sym.includes('-') ? sym : `${sym}-EQ`;
 
   const orderPayload = {
-    uid:      creds.userId,
-    actid:    creds.userId,
-    exch:     'NSE',
+    uid:         creds.userId,
+    actid:       creds.userId,
+    exch:        'NSE',
     tsym,
-    qty:      String(quantity),
-    prc:      String(price ?? 0),
-    trgprc:   String(triggerPrice ?? 0),
-    dscqty:   '0',
-    prd:      _mapProduct(productType),
-    trantype: action.toUpperCase() === 'BUY' ? 'B' : 'S',
-    prctyp:   _mapOrderType(orderType),  // prctyp not prctype
-    ret:      validity.toUpperCase(),
-    remarks:  'stockara',
+    qty:         String(quantity),
+    prc:         String(price ?? 0),
+    trgprc:      String(triggerPrice ?? 0),
+    dscqty:      '0',
+    prd:         _mapProduct(productType),
+    trantype:    action.toUpperCase() === 'BUY' ? 'B' : 'S',
+    prctyp:      _mapOrderType(orderType),
+    ret:         validity.toUpperCase(),
+    remarks:     'stockara',
     ordersource: 'API',
   };
 
-  const res = await withProxyFallback(userId, sess.agent, (ag) =>
-    axios.post(SH_ORDER, _jbody(orderPayload), {
-      headers: _authHeaders(sess.susertoken),
-      timeout: 15_000,
-      validateStatus: () => true,
-      ...(ag && { httpsAgent: ag }),
-    })
-  );
+  const res = await _shoonyaPost('/NorenWClientAPI/PlaceOrder', _jbody(orderPayload), sess.susertoken, sess);
 
   const d = res.data;
   if (res.status >= 400 || d?.stat !== 'Ok' || !d?.norenordno) {
@@ -199,15 +257,7 @@ async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
   const payload = { uid: creds.userId, norenordno: String(orderId) };
-
-  const res = await withProxyFallback(userId, sess.agent, (ag) =>
-    axios.post(SH_HIST, _jbody(payload), {
-      headers: _authHeaders(sess.susertoken),
-      timeout: 10_000,
-      validateStatus: () => true,
-      ...(ag && { httpsAgent: ag }),
-    })
-  );
+  const res = await _shoonyaPost('/NorenWClientAPI/SingleOrdHist', _jbody(payload), sess.susertoken, sess);
 
   const orders = Array.isArray(res.data) ? res.data : (res.data?.stat === 'Ok' ? [res.data] : []);
   const o = orders[orders.length - 1];
