@@ -145,22 +145,33 @@ async function main() {
 
   // ── 3. Egress check through the proxy ────────────────────────────────────
   console.log('\n[3] Egress check through proxy...');
+  // Use Dhan's own fundlimit before we have a token-check — just check what IP
+  // a plain HTTPS call to api.dhan.co reports via ipify, then also what IP
+  // an httpbin-style service sees (httpbin reflects the source IP in JSON).
   try {
-    // Use plain HTTP ipify — avoids SNI issues with HTTPS through IPv6-only proxy
     const r = await axios.get('http://api.ipify.org?format=json', {
       httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
     });
-    console.log(`    Proxy reports egress IP: ${JSON.stringify(r.data)}`);
+    console.log(`    ipify (IPv4-only HTTP): ${JSON.stringify(r.data)}`);
   } catch (e) {
-    // Fall back to the dual-stack HTTPS variant
-    try {
-      const r2 = await axios.get('https://api64.ipify.org?format=json', {
-        httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
-      });
-      console.log(`    Proxy reports egress IP: ${JSON.stringify(r2.data)}`);
-    } catch (e2) {
-      console.log(`    Egress check failed: ${e2.message}`);
-    }
+    console.log(`    ipify HTTP failed: ${e.message}`);
+  }
+  try {
+    // httpbin reflects the actual source IP of the incoming connection
+    const r2 = await axios.get('https://httpbin.org/ip', {
+      httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
+    });
+    console.log(`    httpbin (HTTPS, source IP Dhan would see): ${JSON.stringify(r2.data)}`);
+  } catch (e) {
+    console.log(`    httpbin HTTPS failed: ${e.message}`);
+  }
+  try {
+    const r3 = await axios.get('http://httpbin.org/ip', {
+      httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
+    });
+    console.log(`    httpbin (HTTP): ${JSON.stringify(r3.data)}`);
+  } catch (e) {
+    console.log(`    httpbin HTTP failed: ${e.message}`);
   }
 
   // ── 4. Resolve api.dhan.co to AAAA if proxy is IPv6-only ─────────────────
@@ -238,6 +249,8 @@ async function main() {
   });
 
   console.log(`\n    HTTP ${placeRes.status}`);
+  console.log(`    cf-ray: ${placeRes.headers?.['cf-ray'] ?? 'none'}`);
+  console.log(`    x-amzn-requestid: ${placeRes.headers?.['x-amzn-requestid'] ?? 'none'}`);
   console.log(`    Body: ${JSON.stringify(placeRes.data).slice(0, 400)}`);
 
   const orderId = placeRes.data?.orderId;
