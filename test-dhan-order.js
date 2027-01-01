@@ -196,15 +196,16 @@ async function main() {
   });
   let securityId = null;
   const lines = masterRes.data.split('\n');
-  for (let i = 1; i < lines.length; i++) {   // skip header row
+  for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split(',');
     // CSV columns (0-based):
-    //   0=SEM_EXM_EXCH_ID, 1=SEM_SEGMENT, 2=SEM_SMST_SECURITY_ID,
-    //   5=SEM_TRADING_SYMBOL, 14=SEM_SERIES
-    const segment = cols[1]?.trim();
-    const symbol  = cols[5]?.trim().toUpperCase();
-    const series  = cols[14]?.trim().toUpperCase();
-    if (symbol === SYMBOL && segment === 'NSE_EQ' && (series === 'EQ' || series === '')) {
+    //   0=SEM_EXM_EXCH_ID (NSE/BSE), 1=SEM_SEGMENT (E=equity),
+    //   2=SEM_SMST_SECURITY_ID, 5=SEM_TRADING_SYMBOL, 14=SEM_SERIES
+    const exchange = cols[0]?.trim().toUpperCase();
+    const segment  = cols[1]?.trim().toUpperCase();
+    const symbol   = cols[5]?.trim().toUpperCase();
+    const series   = cols[14]?.trim().toUpperCase();
+    if (exchange === 'NSE' && segment === 'E' && symbol === SYMBOL && series === 'EQ') {
       securityId = cols[2]?.trim();
       break;
     }
