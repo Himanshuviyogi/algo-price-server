@@ -157,7 +157,46 @@ app.get('/server-ip', async (req, res) => {
   }
 });
 
-// Snapshot endpoint — returns all current prices (for cold-start in Flutter)
+// GET /egress-check — outbound diagnostics per address family.
+// Reports the server's IPv4/IPv6 egress IPs and what HTTP status
+// api.kite.trade returns over each family. Lets us distinguish
+// "Cloudflare blocks our IPv4" (kite_v4=403, kite_v6=200) from
+// "no IPv6 route at all" (v6_egress=null) straight from the browser.
+const _famAgent = (family) => new (require('https').Agent)({ family });
+app.get('/egress-check', async (req, res) => {
+  const probe = async (url, family) => {
+    try {
+      const r = await axios.get(url, {
+        timeout: 12_000,
+        validateStatus: () => true,
+        httpsAgent: _famAgent(family),
+      });
+      return String(r.data).trim().slice(0, 64);
+    } catch (e) {
+      return null;
+    }
+  };
+  const kiteStatus = async (family) => {
+    try {
+      const r = await axios.get('https://api.kite.trade/', {
+        timeout: 12_000,
+        validateStatus: () => true,
+        httpsAgent: _famAgent(family),
+      });
+      return r.status;
+    } catch (e) {
+      return `ERR:${e.code ?? e.message}`.slice(0, 40);
+    }
+  };
+  const [v4Egress, v6Egress, kiteV4, kiteV6] = await Promise.all([
+    probe('https://ipv4.icanhazip.com', 4),
+    probe('https://ipv6.icanhazip.com', 6),
+    kiteStatus(4),
+    kiteStatus(6),
+  ]);
+  res.json({ v4_egress: v4Egress, v6_egress: v6Egress, kite_v4: kiteV4, kite_v6: kiteV6 });
+});
+
 app.get('/prices', (req, res) => {
   res.json(priceCache.getAll());
 });
