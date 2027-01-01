@@ -46,6 +46,7 @@
 
 const { HttpsProxyAgent } = require('https-proxy-agent');
 const { SocksProxyAgent } = require('socks-proxy-agent');
+const dns   = require('dns').promises;
 const admin = require('firebase-admin');
 
 // ── Cache ─────────────────────────────────────────────────────────────────────
@@ -287,10 +288,49 @@ function invalidateIpCache(userId) {
   _userCache.delete(userId);
 }
 
+// ── resolveHostForProxy ───────────────────────────────────────────────────────
+// When a user's proxy has IPv6-only outbound (no IPv4), Node must send the
+// proxy a literal IPv6 address in the CONNECT request — not a hostname that
+// might resolve to an A record the proxy cannot reach.
+//
+// Usage (dhan.js, upstox.js etc.):
+//   const base = await resolveHostForProxy('api.dhan.co', egressIp);
+//   // base === 'https://[2600:9000:237a:dc00:...]:443'  when egressIp is IPv6
+//   // base === 'https://api.dhan.co'                    when egressIp is IPv4
+//
+// The returned value is used as the axios base URL for that one request.
+// It is NOT cached — DNS TTL on CloudFront is 60 s and we want fresh IPs.
+
+function _isIpv6Egress(egressIp) {
+  return String(egressIp ?? '').includes(':');
+}
+
+async function resolveHostForProxy(hostname, egressIp) {
+  if (!_isIpv6Egress(egressIp)) {
+    // IPv4 egress — use hostname as-is; Node will resolve to an A record
+    return null; // caller uses original BASE constant
+  }
+  try {
+    const records = await dns.resolve6(hostname);
+    if (!records || records.length === 0) {
+      console.warn(`[IpRouter] No AAAA record for ${hostname} — falling back to hostname`);
+      return null;
+    }
+    // Pick the first AAAA record and return a bracketed IPv6 URL base
+    const ipv6 = records[0];
+    console.log(`[IpRouter] Resolved ${hostname} → [${ipv6}] for IPv6-only proxy`);
+    return `https://[${ipv6}]`;
+  } catch (e) {
+    console.warn(`[IpRouter] AAAA lookup failed for ${hostname}: ${e.message} — using hostname`);
+    return null;
+  }
+}
+
 module.exports = {
   getProxyAgent,
   getEgressIp,
   withProxyFallback,
+  resolveHostForProxy,
   // legacy exports kept so existing orderExecutor.js calls don't break
   getOutboundIp,
   withIpFallback,
