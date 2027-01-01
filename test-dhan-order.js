@@ -225,6 +225,22 @@ async function main() {
   console.log(`    ${SYMBOL} → securityId=${securityId}`);
 
   // ── 7. Place order — LIMIT BUY 1 @ ₹1 (safe, never fills) ───────────────
+  // 7a: First try WITHOUT proxy (direct from server IP) to confirm whitelist status
+  console.log('\n[7a] Placing order WITHOUT proxy (direct server IP = 31.172.87.141)...');
+  const directRes = await axios.post('https://api.dhan.co/v2/orders', orderBody, {
+    headers: {
+      'access-token': accessToken,
+      'Content-Type': 'application/json',
+      'Accept':       'application/json',
+    },
+    timeout: 15_000,
+    validateStatus: () => true,
+  });
+  console.log(`    HTTP ${directRes.status}  ${JSON.stringify(directRes.data).slice(0, 200)}`);
+  console.log(`    (DH-901=token ok/IP ok but token expired, DH-905=IP blocked, orderId=success)`);
+
+  // 7b: Now via proxy
+  console.log(`\n[7b] Placing order through proxy → ${dhanBase}/orders`);
   const orderBody = {
     dhanClientId:      clientId,
     transactionType:   'BUY',
@@ -241,7 +257,8 @@ async function main() {
     afterMarketOrder:  false,
   };
 
-  console.log(`\n[7] Placing order through proxy → ${dhanBase}/orders`);
+  // 7b: Now via proxy
+  console.log(`\n[7b] Placing order through proxy → ${dhanBase}/orders`);
   console.log(`    Body: ${JSON.stringify(orderBody)}`);
 
   const placeRes = await axios.post(`${dhanBase}/orders`, orderBody, {
@@ -255,7 +272,7 @@ async function main() {
 
   const orderId = placeRes.data?.orderId;
   if (!orderId) {
-    console.log('\n❌ Order placement FAILED — no orderId returned.');
+    console.log('\n❌ Order placement via proxy FAILED — no orderId returned.');
     sep();
     return;
   }
