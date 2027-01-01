@@ -15,7 +15,7 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const FYERS_BASE  = 'https://api-t1.fyers.in';
 const LOGIN_URL   = 'https://api-t1.fyers.in/api/v3/generate-authcode';
@@ -51,7 +51,7 @@ function _tokenExpiresAt() {
  * Exchange an auth_code for an access_token.
  * Called by the OAuth callback endpoint in server.js.
  */
-async function exchangeToken({ appId, appSecret, authCode }, localAddress = null) {
+async function exchangeToken({ appId, appSecret, authCode }, agent = null) {
   if (!appId || !appSecret || !authCode) {
     throw new Error('Fyers: appId, appSecret and authCode are required');
   }
@@ -66,7 +66,7 @@ async function exchangeToken({ appId, appSecret, authCode }, localAddress = null
     code:       authCode,
   };
 
-  const res = await withIpFallback(null, localAddress, (addr) =>
+  const res = await withProxyFallback(null, agent, (ag) =>
     axios.post(TOKEN_URL, body, {
       headers: {
         'Content-Type': 'application/json',
@@ -74,7 +74,7 @@ async function exchangeToken({ appId, appSecret, authCode }, localAddress = null
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -120,20 +120,22 @@ async function getSessionForUser(userId, creds) {
   const fp = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { accessToken: cached.accessToken, appId: cached.appId, localAddress: cached.localAddress };
+    return { accessToken: cached.accessToken, appId: cached.appId, agent: cached.agent, egressIp: cached.egressIp };
   }
 
-  const localAddress = await getOutboundIp(userId);
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
 
   _sessionCache.set(userId, {
-    accessToken:  creds.accessToken,
-    appId:        creds.appId,
-    credsHash:    fp,
-    localAddress,
+    accessToken: creds.accessToken,
+    appId:       creds.appId,
+    credsHash:   fp,
+    agent,
+    egressIp,
     expiresAt,
   });
 
-  return { accessToken: creds.accessToken, appId: creds.appId, localAddress };
+  return { accessToken: creds.accessToken, appId: creds.appId, agent, egressIp };
 }
 
 // ── _authHeader ───────────────────────────────────────────────────────────────
@@ -227,7 +229,7 @@ async function placeOrderForUser({
     orderTag:       'stockara',
   };
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(`${FYERS_BASE}/api/v3/orders/sync`, body, {
       headers: {
         'Authorization': _authHeader(sess.appId, sess.accessToken),
@@ -236,7 +238,7 @@ async function placeOrderForUser({
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -269,7 +271,7 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${FYERS_BASE}/api/v3/orders`, {
       params: { id: orderId },
       headers: {
@@ -278,7 +280,7 @@ async function getOrderStatus(orderId, userId, creds) {
       },
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 

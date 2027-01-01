@@ -19,7 +19,7 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const AB_BASE   = 'https://a3.aliceblueonline.com/open-api/od/v1';
 const ANT_LOGIN = 'https://ant.aliceblueonline.com';
@@ -88,26 +88,28 @@ function _tokenExpiresAt() {
 async function getSessionForUser(userId, creds) {
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt) {
-    return { userSession: cached.userSession, clientId: cached.clientId, localAddress: cached.localAddress };
+    return { userSession: cached.userSession, clientId: cached.clientId, agent: cached.agent, egressIp: cached.egressIp };
   }
 
   if (!creds?.userSession) {
     throw new Error('Alice Blue session expired — please reconnect your broker in the app');
   }
 
-  const localAddress = await getOutboundIp(userId);
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
 
   _sessionCache.set(userId, {
-    userSession:  creds.userSession,
-    clientId:     creds.clientId ?? '',
-    localAddress: localAddress,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    userSession: creds.userSession,
+    clientId:    creds.clientId ?? '',
+    agent,
+    egressIp,
+    expiresAt:   Date.now() + SESSION_TTL_MS,
   });
 
   console.log(`[AliceBlue] ✅ Session loaded for user ${userId} — client ${creds.clientId}` +
-    (localAddress ? ` outboundIp=${localAddress}` : ''));
+    (egressIp ? ` egressIp=${egressIp}` : ''));
 
-  return { userSession: creds.userSession, clientId: creds.clientId ?? '', localAddress };
+  return { userSession: creds.userSession, clientId: creds.clientId ?? '', agent, egressIp };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -181,7 +183,7 @@ async function placeOrderForUser({
 
   console.log(`[AliceBlue] placeOrder body:`, JSON.stringify(orderBody));
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(
       `${AB_BASE}/orders/placeorder`,
       orderBody,
@@ -193,7 +195,7 @@ async function placeOrderForUser({
         },
         timeout: 15_000,
         validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
+        ...(ag && { httpsAgent: ag }),
       }
     )
   );
@@ -216,7 +218,7 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(
       `${AB_BASE}/orders/history`,
       { brokerOrderId: String(orderId) },
@@ -227,7 +229,7 @@ async function getOrderStatus(orderId, userId, creds) {
         },
         timeout: 10_000,
         validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
+        ...(ag && { httpsAgent: ag }),
       }
     )
   );

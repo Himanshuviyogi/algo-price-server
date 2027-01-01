@@ -23,7 +23,7 @@
 const axios  = require('axios');
 const crypto = require('crypto');
 const admin  = require('firebase-admin');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const DHAN_BASE   = 'https://api.dhan.co/v2';
 const MASTER_URL  = 'https://images.dhan.co/api-data/api-scrip-master.csv';
@@ -149,11 +149,11 @@ function invalidateSession(userId) {
 // Dhan has no login endpoint — the access token IS the bearer token.
 // We validate it by calling /fundlimit. A 401/403 means the token is expired
 // or invalid — caller must prompt the user to regenerate it from the Dhan app.
-async function loginWithCreds({ clientId, accessToken }, localAddress = null) {
+async function loginWithCreds({ clientId, accessToken }, agent = null) {
   if (!clientId || !accessToken) {
     throw new Error('Dhan credentials incomplete — client_id and access_token are required');
   }
-  const res = await withIpFallback(null, localAddress, (addr) =>
+  const res = await withProxyFallback(null, agent, (ag) =>
     axios.get(`${DHAN_BASE}/fundlimit`, {
       headers: {
         'access-token': accessToken,
@@ -162,7 +162,7 @@ async function loginWithCreds({ clientId, accessToken }, localAddress = null) {
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
   if (res.status === 401 || res.status === 403) {
@@ -179,14 +179,15 @@ async function getSessionForUser(userId, creds) {
   const fp = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { accessToken: cached.accessToken, clientId: cached.clientId, localAddress: cached.localAddress };
+    return { accessToken: cached.accessToken, clientId: cached.clientId, agent: cached.agent, egressIp: cached.egressIp };
   }
 
-  const localAddress = await getOutboundIp(userId);
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
   let session;
   try {
-    session = await withIpFallback(userId, localAddress, (addr) =>
-      loginWithCreds(creds, addr)
+    session = await withProxyFallback(userId, agent, (ag) =>
+      loginWithCreds(creds, ag)
     );
   } catch (err) {
     // Token is invalid or expired — write to Firestore immediately so the
@@ -197,18 +198,18 @@ async function getSessionForUser(userId, creds) {
     throw err;
   }
 
-  const effectiveAddr = await getOutboundIp(userId);
   _sessionCache.set(userId, {
-    accessToken:  session.accessToken,
-    clientId:     session.clientId,
-    credsHash:    fp,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    accessToken: session.accessToken,
+    clientId:    session.clientId,
+    credsHash:   fp,
+    agent,
+    egressIp,
+    expiresAt:   Date.now() + SESSION_TTL_MS,
   });
 
   console.log(`[Dhan] ✅ Session validated for user ${userId} — client ${creds.clientId}` +
-    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : ''));
-  return { accessToken: session.accessToken, clientId: session.clientId, localAddress: effectiveAddr };
+    (egressIp ? ` egressIp=${egressIp}` : ''));
+  return { accessToken: session.accessToken, clientId: session.clientId, agent, egressIp };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -254,8 +255,8 @@ async function placeOrderForUser({
     afterMarketOrder:  false,
   };
 
-  console.log(`[Dhan] Placing order for user ${userId}: ${action} ${quantity}x${symbol} securityId=${securityId} outboundIp=${sess.localAddress || 'server-default'}`);
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  console.log(`[Dhan] Placing order for user ${userId}: ${action} ${quantity}x${symbol} securityId=${securityId} egressIp=${sess.egressIp || 'server-default'}`);
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(`${DHAN_BASE}/orders`, body, {
       headers: {
         'access-token': sess.accessToken,
@@ -264,7 +265,7 @@ async function placeOrderForUser({
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -288,7 +289,7 @@ async function placeOrderForUser({
     // DH-911 = static IP not whitelisted
     if (code === 'DH-911') {
       throw new Error(
-        `Dhan rejected the order: IP ${sess.localAddress || '(server default)'} is not whitelisted. ` +
+        `Dhan rejected the order: IP ${sess.egressIp || '(server default)'} is not whitelisted. ` +
         `Please whitelist your server IP in Dhan → Profile → DhanHQ APIs → Static IP Setting.`
       );
     }
@@ -302,12 +303,12 @@ async function placeOrderForUser({
 // ── getOrderStatus ────────────────────────────────────────────────────────────
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${DHAN_BASE}/orders/${orderId}`, {
       headers: { 'access-token': sess.accessToken, 'Accept': 'application/json' },
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
   const o = res.data;

@@ -28,7 +28,7 @@ const axios     = require('axios');
 const crypto    = require('crypto');
 const speakeasy = require('speakeasy');
 const qs        = require('querystring');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const KN_LOGIN_BASE = 'https://mis.kotaksecurities.com';
 const NEO_FIN_KEY   = 'neotradeapi';
@@ -50,7 +50,7 @@ function invalidateSession(userId) {
 }
 
 // ── loginWithCreds ────────────────────────────────────────────────────────────
-async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, localAddress = null) {
+async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, agent = null) {
   if (!accessToken || !ucc || !mobile || !mpin || !totpSecret) {
     throw new Error(
       'Kotak Neo credentials incomplete — access_token, client_id (UCC), mobile, pin (MPIN), and totp_secret are required'
@@ -64,7 +64,7 @@ async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, lo
 
   const totp = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
 
-  const ipOpt = (addr) => (addr ? { localAddress: addr } : {});
+  const agOpt = (ag) => (ag ? { httpsAgent: ag } : {});
 
   // Step 1: TOTP login -> viewToken + viewSid
   const step1Res = await axios.post(
@@ -79,7 +79,7 @@ async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, lo
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...ipOpt(localAddress),
+      ...agOpt(agent),
     }
   );
 
@@ -107,7 +107,7 @@ async function loginWithCreds({ accessToken, ucc, mobile, mpin, totpSecret }, lo
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...ipOpt(localAddress),
+      ...agOpt(agent),
     }
   );
 
@@ -136,37 +136,39 @@ async function getSessionForUser(userId, creds) {
 
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
     return {
-      tradeToken:   cached.tradeToken,
-      tradeSid:     cached.tradeSid,
-      baseUrl:      cached.baseUrl,
-      accessToken:  cached.accessToken,
-      localAddress: cached.localAddress,
+      tradeToken:  cached.tradeToken,
+      tradeSid:    cached.tradeSid,
+      baseUrl:     cached.baseUrl,
+      accessToken: cached.accessToken,
+      agent:       cached.agent,
+      egressIp:    cached.egressIp,
     };
   }
 
-  const localAddress = await getOutboundIp(userId);
-  const session      = await withIpFallback(userId, localAddress, (addr) =>
-    loginWithCreds(creds, addr)
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
+  const session  = await withProxyFallback(userId, agent, (ag) =>
+    loginWithCreds(creds, ag)
   );
-  const effectiveAddr = await getOutboundIp(userId);
 
   _sessionCache.set(userId, {
-    tradeToken:   session.tradeToken,
-    tradeSid:     session.tradeSid,
-    baseUrl:      session.baseUrl,
-    accessToken:  session.accessToken,
-    credsHash:    fp,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    tradeToken:  session.tradeToken,
+    tradeSid:    session.tradeSid,
+    baseUrl:     session.baseUrl,
+    accessToken: session.accessToken,
+    credsHash:   fp,
+    agent,
+    egressIp,
+    expiresAt:   Date.now() + SESSION_TTL_MS,
   });
 
   console.log(
     `[KotakNeo] Session created for user ${userId}` +
-    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : '') +
+    (egressIp ? ` egressIp=${egressIp}` : '') +
     ` baseUrl=${session.baseUrl}`
   );
 
-  return { ...session, localAddress: effectiveAddr };
+  return { ...session, agent, egressIp };
 }
 
 // ── Mappers ───────────────────────────────────────────────────────────────────
@@ -243,7 +245,7 @@ async function placeOrderForUser({
     'Accept':       'application/json',
   });
 
-  const _doPlace = (s, addr) =>
+  const _doPlace = (s, ag) =>
     axios.post(
       `${s.baseUrl}/quick/order/rule/ms/place`,
       qs.stringify({ jData }),
@@ -251,11 +253,11 @@ async function placeOrderForUser({
         headers: _buildHeaders(s),
         timeout: 15_000,
         validateStatus: () => true,
-        ...(addr && { localAddress: addr }),
+        ...(ag && { httpsAgent: ag }),
       }
     );
 
-  let res = await withIpFallback(userId, sess.localAddress, (addr) => _doPlace(sess, addr));
+  let res = await withProxyFallback(userId, sess.agent, (ag) => _doPlace(sess, ag));
 
   // Kotak Neo returns 401/403 when the trade token has expired mid-session.
   // Re-login once and retry rather than failing the order.
@@ -264,7 +266,7 @@ async function placeOrderForUser({
     console.warn(`[KotakNeo] Token expired for user ${userId} — re-logging in`);
     invalidateSession(userId);
     const sess2 = await getSessionForUser(userId, creds);
-    res = await withIpFallback(userId, sess2.localAddress, (addr) => _doPlace(sess2, addr));
+    res = await withProxyFallback(userId, sess2.agent, (ag) => _doPlace(sess2, ag));
   }
 
   const d = res.data?.data ?? res.data;
@@ -281,7 +283,7 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${sess.baseUrl}/quick/user/orders`, {
       headers: {
         'Auth':        sess.tradeToken,
@@ -291,7 +293,7 @@ async function getOrderStatus(orderId, userId, creds) {
       },
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 

@@ -25,7 +25,7 @@
 const axios     = require('axios');
 const crypto    = require('crypto');
 const speakeasy = require('speakeasy');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const MS_BASE = 'https://api.miraeassetmaps.in';
 
@@ -56,12 +56,12 @@ const _authHdrs = (jwtToken, apiKey) => ({
 });
 
 // ── loginWithCreds ────────────────────────────────────────────────────────────
-async function loginWithCreds({ clientId, apiKey, password, totpSecret }, localAddress = null) {
+async function loginWithCreds({ clientId, apiKey, password, totpSecret }, agent = null) {
   if (!clientId || !apiKey || !password || !totpSecret) {
     throw new Error('MStock credentials incomplete — client_id, api_key, password and totp_secret are required');
   }
 
-  const opts = localAddress ? { localAddress } : {};
+  const opts = agent ? { httpsAgent: agent } : {};
 
   // Step 1 — login → refreshToken ───────────────────────────────────────────
   const totp1 = speakeasy.totp({ secret: totpSecret, encoding: 'base32' });
@@ -111,24 +111,25 @@ async function getSessionForUser(userId, creds) {
   const fp     = _fp(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.fp === fp) {
-    return { jwtToken: cached.jwtToken, clientId: cached.clientId, apiKey: cached.apiKey, localAddress: cached.localAddress };
+    return { jwtToken: cached.jwtToken, clientId: cached.clientId, apiKey: cached.apiKey, agent: cached.agent, egressIp: cached.egressIp };
   }
 
-  const localAddress = await getOutboundIp(userId);
-  const sess = await withIpFallback(userId, localAddress, (addr) => loginWithCreds(creds, addr));
-  const effectiveAddr = await getOutboundIp(userId);
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
+  const sess     = await withProxyFallback(userId, agent, (ag) => loginWithCreds(creds, ag));
 
   _sessionCache.set(userId, {
-    jwtToken:     sess.jwtToken,
-    clientId:     sess.clientId,
-    apiKey:       sess.apiKey,
+    jwtToken:  sess.jwtToken,
+    clientId:  sess.clientId,
+    apiKey:    sess.apiKey,
     fp,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    agent,
+    egressIp,
+    expiresAt: Date.now() + SESSION_TTL_MS,
   });
 
   console.log(`[MStock] ✅ Session cached for user ${userId} — client ${creds.clientId}`);
-  return { jwtToken: sess.jwtToken, clientId: sess.clientId, apiKey: sess.apiKey, localAddress: effectiveAddr };
+  return { jwtToken: sess.jwtToken, clientId: sess.clientId, apiKey: sess.apiKey, agent, egressIp };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -172,20 +173,20 @@ async function placeOrderForUser({
     stoploss:        '0',
   };
 
-  const doPlace = (addr) => axios.post(
+  const doPlace = (ag) => axios.post(
     `${MS_BASE}/openapi/typeb/orders/regular`,
     body,
-    { headers: _authHdrs(sess.jwtToken, sess.apiKey), timeout: 15_000, validateStatus: () => true, ...(addr && { localAddress: addr }) }
+    { headers: _authHdrs(sess.jwtToken, sess.apiKey), timeout: 15_000, validateStatus: () => true, ...(ag && { httpsAgent: ag }) }
   );
 
-  let res = await withIpFallback(userId, sess.localAddress, doPlace);
+  let res = await withProxyFallback(userId, sess.agent, doPlace);
 
   if (res.status === 401 || res.status === 403) {
     invalidateSession(userId);
     const sess2 = await getSessionForUser(userId, creds);
     res = await axios.post(
       `${MS_BASE}/openapi/typeb/orders/regular`, body,
-      { headers: _authHdrs(sess2.jwtToken, sess2.apiKey), timeout: 15_000, validateStatus: () => true, ...(sess2.localAddress && { localAddress: sess2.localAddress }) }
+      { headers: _authHdrs(sess2.jwtToken, sess2.apiKey), timeout: 15_000, validateStatus: () => true, ...(sess2.agent && { httpsAgent: sess2.agent }) }
     );
   }
 
@@ -209,12 +210,12 @@ function _extractOrderId(res, userId, action, quantity, symbol) {
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${MS_BASE}/openapi/typeb/orders`, {
       headers: _authHdrs(sess.jwtToken, sess.apiKey),
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 

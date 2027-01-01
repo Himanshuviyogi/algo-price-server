@@ -19,7 +19,7 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const SH_BASE     = 'https://api.shoonya.com/NorenWClientAPI';
 const SH_ORDER    = `${SH_BASE}/PlaceOrder`;
@@ -68,7 +68,7 @@ function buildLoginUrl({ appKey, uid }) {
 }
 
 // ── exchangeToken ─────────────────────────────────────────────────────────────
-async function exchangeToken({ appKey, secretCode, authCode }, localAddress = null) {
+async function exchangeToken({ appKey, secretCode, authCode }, agent = null) {
   if (!appKey || !secretCode || !authCode) {
     throw new Error('Shoonya: appKey, secretCode and authCode are required');
   }
@@ -84,7 +84,7 @@ async function exchangeToken({ appKey, secretCode, authCode }, localAddress = nu
       headers: { 'Content-Type': 'text/plain', 'Accept': 'application/json' },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(localAddress && { localAddress }),
+      ...(agent && { httpsAgent: agent }),
     }
   );
 
@@ -111,20 +111,22 @@ async function getSessionForUser(userId, creds) {
   const fp     = _fp(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.fp === fp) {
-    return { susertoken: cached.susertoken, userId: cached.userId, localAddress: cached.localAddress };
+    return { susertoken: cached.susertoken, userId: cached.userId, agent: cached.agent, egressIp: cached.egressIp };
   }
 
-  const localAddress = await getOutboundIp(userId);
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
 
   _sessionCache.set(userId, {
-    susertoken:   creds.susertoken,
-    userId:       creds.userId,
+    susertoken: creds.susertoken,
+    userId:     creds.userId,
     fp,
-    localAddress,
-    expiresAt:    creds.tokenExpiresAt,
+    agent,
+    egressIp,
+    expiresAt:  creds.tokenExpiresAt,
   });
 
-  return { susertoken: creds.susertoken, userId: creds.userId, localAddress };
+  return { susertoken: creds.susertoken, userId: creds.userId, agent, egressIp };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -166,12 +168,12 @@ async function placeOrderForUser({
     ordersource: 'API',
   };
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(SH_ORDER, _jbody(orderPayload), {
       headers: _authHeaders(sess.susertoken),
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -191,12 +193,12 @@ async function getOrderStatus(orderId, userId, creds) {
 
   const payload = { uid: creds.userId, norenordno: String(orderId) };
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(SH_HIST, _jbody(payload), {
       headers: _authHeaders(sess.susertoken),
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 

@@ -17,7 +17,7 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const KITE_BASE   = 'https://api.kite.trade';
 const LOGIN_URL   = 'https://kite.zerodha.com/connect/login';
@@ -52,7 +52,7 @@ function _tokenExpiresAt() {
  * Exchange a request_token for an access_token.
  * Called by the OAuth callback endpoint in server.js.
  */
-async function exchangeToken({ apiKey, apiSecret, requestToken }, localAddress = null) {
+async function exchangeToken({ apiKey, apiSecret, requestToken }, userId = null) {
   if (!apiKey || !apiSecret || !requestToken) {
     throw new Error('Zerodha: apiKey, apiSecret and requestToken are required');
   }
@@ -62,8 +62,9 @@ async function exchangeToken({ apiKey, apiSecret, requestToken }, localAddress =
     .digest('hex');
 
   const params = new URLSearchParams({ api_key: apiKey, request_token: requestToken, checksum });
+  const agent  = userId ? await getProxyAgent(userId, null) : null;
 
-  const res = await withIpFallback(null, localAddress, (addr) =>
+  const res = await withProxyFallback(userId, agent, (ag) =>
     axios.post(`${KITE_BASE}/session/token`, params.toString(), {
       headers: {
         'X-Kite-Version': '3',
@@ -72,7 +73,7 @@ async function exchangeToken({ apiKey, apiSecret, requestToken }, localAddress =
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -118,22 +119,25 @@ async function getSessionForUser(userId, creds) {
 
   const fp = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
+
+  // Resolve proxy first — include in fingerprint so IP changes bust cache
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
+
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { accessToken: cached.accessToken, apiKey: cached.apiKey, localAddress: cached.localAddress };
+    return { accessToken: cached.accessToken, apiKey: cached.apiKey, agent: cached.agent, egressIp: cached.egressIp };
   }
 
-  const localAddress = await getOutboundIp(userId);
-  const effectiveAddr = localAddress; // no login call needed — token already exchanged
-
   _sessionCache.set(userId, {
-    accessToken:  creds.accessToken,
-    apiKey:       creds.apiKey,
-    credsHash:    fp,
-    localAddress: effectiveAddr,
-    expiresAt:    expiresAt,
+    accessToken: creds.accessToken,
+    apiKey:      creds.apiKey,
+    credsHash:   fp,
+    agent,
+    egressIp,
+    expiresAt:   expiresAt,
   });
 
-  return { accessToken: creds.accessToken, apiKey: creds.apiKey, localAddress: effectiveAddr };
+  return { accessToken: creds.accessToken, apiKey: creds.apiKey, agent, egressIp };
 }
 
 // ── _authHeader ───────────────────────────────────────────────────────────────
@@ -177,7 +181,7 @@ async function placeOrderForUser({
     validity:         validity.toUpperCase(),
   });
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(`${KITE_BASE}/orders/regular`, params.toString(), {
       headers: {
         'X-Kite-Version': '3',
@@ -187,7 +191,7 @@ async function placeOrderForUser({
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -218,7 +222,7 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${KITE_BASE}/orders/${orderId}`, {
       headers: {
         'X-Kite-Version': '3',
@@ -227,7 +231,7 @@ async function getOrderStatus(orderId, userId, creds) {
       },
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 

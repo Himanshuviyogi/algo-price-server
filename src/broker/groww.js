@@ -15,7 +15,7 @@
 
 const axios  = require('axios');
 const crypto = require('crypto');
-const { getOutboundIp, withIpFallback } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const GROWW_BASE       = 'https://api.groww.in/v1';
 const TOKEN_ENDPOINT   = `${GROWW_BASE}/token/api/access`;
@@ -38,7 +38,7 @@ function invalidateSession(userId) {
 // ── _generateToken ────────────────────────────────────────────────────────────
 // Calls POST /v1/token/api/access with the approval (API Key + Secret) flow.
 // The checksum is SHA256(apiSecret + timestamp_epoch_seconds).
-async function _generateToken(apiKey, apiSecret, localAddress = null) {
+async function _generateToken(apiKey, apiSecret, agent = null) {
   const timestamp = String(Math.floor(Date.now() / 1000));
   const checksum  = crypto.createHash('sha256')
     .update(apiSecret + timestamp)
@@ -57,7 +57,7 @@ async function _generateToken(apiKey, apiSecret, localAddress = null) {
     },
     timeout: 15_000,
     validateStatus: () => true,
-    ...(localAddress && { localAddress }),
+    ...(agent && { httpsAgent: agent }),
   });
 
   const d = res.data;
@@ -79,11 +79,11 @@ async function _generateToken(apiKey, apiSecret, localAddress = null) {
 
 // ── loginWithCreds ────────────────────────────────────────────────────────────
 // Generates a fresh access token using API Key + Secret and validates it.
-async function loginWithCreds({ apiKey, apiSecret }, localAddress = null) {
+async function loginWithCreds({ apiKey, apiSecret }, agent = null) {
   if (!apiKey || !apiSecret) {
     throw new Error('Groww credentials incomplete — api_key and api_secret are required');
   }
-  const accessToken = await _generateToken(apiKey, apiSecret, localAddress);
+  const accessToken = await _generateToken(apiKey, apiSecret, agent);
   return { accessToken, apiKey };
 }
 
@@ -92,25 +92,26 @@ async function getSessionForUser(userId, creds) {
   const fp     = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { accessToken: cached.accessToken, localAddress: cached.localAddress };
+    return { accessToken: cached.accessToken, agent: cached.agent, egressIp: cached.egressIp };
   }
 
-  const localAddress = await getOutboundIp(userId);
-  const session = await withIpFallback(userId, localAddress, (addr) =>
-    loginWithCreds(creds, addr)
+  const agent    = await getProxyAgent(userId, null);
+  const egressIp = await getEgressIp(userId, null);
+  const session  = await withProxyFallback(userId, agent, (ag) =>
+    loginWithCreds(creds, ag)
   );
-  const effectiveAddr = await getOutboundIp(userId);
 
   _sessionCache.set(userId, {
-    accessToken:  session.accessToken,
-    credsHash:    fp,
-    localAddress: effectiveAddr,
-    expiresAt:    Date.now() + SESSION_TTL_MS,
+    accessToken: session.accessToken,
+    credsHash:   fp,
+    agent,
+    egressIp,
+    expiresAt:   Date.now() + SESSION_TTL_MS,
   });
 
   console.log(`[Groww] ✅ Session created for user ${userId}` +
-    (effectiveAddr ? ` outboundIp=${effectiveAddr}` : ''));
-  return { accessToken: session.accessToken, localAddress: effectiveAddr };
+    (egressIp ? ` egressIp=${egressIp}` : ''));
+  return { accessToken: session.accessToken, agent, egressIp };
 }
 
 // ── _friendlyError ────────────────────────────────────────────────────────────
@@ -181,7 +182,7 @@ async function placeOrderForUser({
     order_reference_id: orderRefId,
   };
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.post(`${GROWW_BASE}/order/create`, body, {
       headers: {
         'Authorization':  `Bearer ${sess.accessToken}`,
@@ -191,7 +192,7 @@ async function placeOrderForUser({
       },
       timeout: 15_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
@@ -209,7 +210,7 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
 
-  const res = await withIpFallback(userId, sess.localAddress, (addr) =>
+  const res = await withProxyFallback(userId, sess.agent, (ag) =>
     axios.get(`${GROWW_BASE}/order/status/${orderId}`, {
       params: { segment: 'CASH' },
       headers: {
@@ -219,7 +220,7 @@ async function getOrderStatus(orderId, userId, creds) {
       },
       timeout: 10_000,
       validateStatus: () => true,
-      ...(addr && { localAddress: addr }),
+      ...(ag && { httpsAgent: ag }),
     })
   );
 
