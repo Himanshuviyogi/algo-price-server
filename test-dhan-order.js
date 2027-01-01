@@ -1,0 +1,238 @@
+/**
+ * test-dhan-order.js — Direct Dhan order placement through assigned proxy
+ * ────────────────────────────────────────────────────────────────────────
+ * Reads everything from Firestore for the given user — Dhan credentials
+ * AND proxy details — then places a real order through the proxy exactly
+ * as the price-server does, bypassing all in-memory session caches.
+ *
+ * Steps:
+ *   1. Load user proxy fields from users/{uid}
+ *   2. Load Dhan credentials from users/{uid}/broker_connections/dhan
+ *   3. Print what egress IP the proxy reports (ipify dual-stack)
+ *   4. Resolve api.dhan.co → AAAA record (so IPv6-only proxy can reach it)
+ *   5. Validate token via GET /fundlimit through the proxy
+ *   6. Resolve Dhan security ID for the symbol from instrument master
+ *   7. POST /orders through the proxy — LIMIT BUY 1 @ ₹1 (never fills)
+ *   8. Cancel the order immediately
+ *
+ * Run:
+ *   node test-dhan-order.js
+ *   node test-dhan-order.js --uid C4uVfNpAUNNBCBkKsZhpYjZfj2x2
+ *   node test-dhan-order.js --uid C4uVfNpAUNNBCBkKsZhpYjZfj2x2 --symbol RELIANCE
+ */
+
+require('dns').setServers(['8.8.8.8', '1.1.1.1']);
+require('dotenv').config();
+
+const fs    = require('fs');
+const path  = require('path');
+const dns   = require('dns').promises;
+const axios = require('axios');
+const admin = require('firebase-admin');
+const { HttpsProxyAgent } = require('https-proxy-agent');
+const { SocksProxyAgent  } = require('socks-proxy-agent');
+
+// ── Args ──────────────────────────────────────────────────────────────────────
+const arg = (flag) => {
+  const i = process.argv.indexOf(flag);
+  return i !== -1 ? process.argv[i + 1] : null;
+};
+const USER_ID = arg('--uid') || 'C4uVfNpAUNNBCBkKsZhpYjZfj2x2';
+const SYMBOL  = (arg('--symbol') || 'SBIN').toUpperCase();
+
+// ── Firebase init ─────────────────────────────────────────────────────────────
+function initFirebase() {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT || './firebase-service-account.json';
+  let credential;
+  if (raw.trim().startsWith('{')) {
+    credential = admin.credential.cert(JSON.parse(raw));
+  } else {
+    const p = path.resolve(__dirname, raw);
+    if (!fs.existsSync(p)) throw new Error(`Service account not found: ${p}`);
+    credential = admin.credential.cert(JSON.parse(fs.readFileSync(p, 'utf8')));
+  }
+  admin.initializeApp({ credential });
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+const sep = () => console.log('─'.repeat(64));
+const stripBrackets = (s) => String(s ?? '').trim().replace(/^\[/, '').replace(/\]$/, '');
+const isIpv6 = (ip) => String(ip ?? '').includes(':');
+
+function buildProxyUrl({ protocol = 'http', username, password, host, port }) {
+  const enc  = encodeURIComponent;
+  const h    = stripBrackets(host);
+  const hostPart = isIpv6(h) ? `[${h}]` : h;
+  return `${protocol}://${enc(username)}:${enc(password)}@${hostPart}:${port}`;
+}
+
+function makeAgent(proxyUrl) {
+  return proxyUrl.startsWith('socks')
+    ? new SocksProxyAgent(proxyUrl)
+    : new HttpsProxyAgent(proxyUrl);
+}
+
+async function resolveAAAA(hostname) {
+  try {
+    const records = await dns.resolve6(hostname);
+    return records?.[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+async function main() {
+  console.log('═'.repeat(64));
+  console.log('  Dhan direct order test through assigned proxy');
+  console.log(`  user: ${USER_ID}   symbol: ${SYMBOL}`);
+  console.log('═'.repeat(64));
+
+  initFirebase();
+  const db = admin.firestore();
+
+  // ── 1. User proxy fields ──────────────────────────────────────────────────
+  const userSnap = await db.collection('users').doc(USER_ID).get();
+  if (!userSnap.exists) throw new Error(`User ${USER_ID} not found in Firestore`);
+  const u = userSnap.data();
+
+  const proxy = {
+    protocol: u.proxy_protocol || 'http',
+    username: u.proxy_username,
+    password: u.proxy_password,
+    host:     stripBrackets(u.proxy_host),
+    port:     u.proxy_port,
+    ip:       stripBrackets(u.proxy_ip || u.assigned_ip),
+  };
+
+  console.log(`\n[1] Proxy   : ${proxy.protocol}://${proxy.host}:${proxy.port}`);
+  console.log(`    Egress IP: ${proxy.ip || '(not set)'}`);
+
+  if (!proxy.host || !proxy.port) {
+    throw new Error('No proxy assigned to this user — set proxy_host and proxy_port on the user doc');
+  }
+
+  const proxyUrl = buildProxyUrl(proxy);
+  const agent    = makeAgent(proxyUrl);
+
+  // ── 2. Dhan credentials ───────────────────────────────────────────────────
+  const bSnap = await db.collection('users').doc(USER_ID)
+    .collection('broker_connections').doc('dhan').get();
+  if (!bSnap.exists) throw new Error(`No dhan broker_connection doc for ${USER_ID}`);
+  const b = bSnap.data();
+  const accessToken = b.access_token;
+  const clientId    = b.client_id;
+
+  console.log(`[2] Dhan    : clientId=${clientId}  token=${accessToken ? 'present' : 'MISSING'}`);
+  if (!accessToken) throw new Error('No Dhan access token — user must regenerate from Dhan app');
+
+  const dhanHeaders = {
+    'access-token': accessToken,
+    'Content-Type': 'application/json',
+    'Accept':       'application/json',
+  };
+
+  // ── 3. Egress check through the proxy ────────────────────────────────────
+  console.log('\n[3] Egress check through proxy...');
+  try {
+    const r = await axios.get('https://api64.ipify.org?format=json', {
+      httpsAgent: agent, timeout: 12_000, validateStatus: () => true,
+    });
+    console.log(`    Proxy reports egress IP: ${JSON.stringify(r.data)}`);
+  } catch (e) {
+    console.log(`    Egress check failed: ${e.message}`);
+  }
+
+  // ── 4. Resolve api.dhan.co to AAAA if proxy is IPv6-only ─────────────────
+  let dhanBase = 'https://api.dhan.co/v2';
+  if (isIpv6(proxy.ip)) {
+    console.log('\n[4] IPv6 proxy — resolving api.dhan.co AAAA...');
+    const aaaa = await resolveAAAA('api.dhan.co');
+    if (aaaa) {
+      dhanBase = `https://[${aaaa}]/v2`;
+      console.log(`    Resolved → ${dhanBase}`);
+    } else {
+      console.log('    No AAAA record — using hostname (may fail on IPv6-only proxy)');
+    }
+  } else {
+    console.log('\n[4] IPv4 proxy — using hostname api.dhan.co');
+  }
+
+  // ── 5. Validate token via /fundlimit ──────────────────────────────────────
+  console.log('\n[5] Validating token via /fundlimit through proxy...');
+  const fl = await axios.get(`${dhanBase}/fundlimit`, {
+    headers: dhanHeaders, httpsAgent: agent, timeout: 15_000, validateStatus: () => true,
+  });
+  console.log(`    HTTP ${fl.status}  ${JSON.stringify(fl.data).slice(0, 200)}`);
+  if (fl.status !== 200) {
+    throw new Error(`/fundlimit failed HTTP ${fl.status} — ${JSON.stringify(fl.data).slice(0, 200)}`);
+  }
+  console.log('    ✅ Token valid, proxy accepted by Dhan');
+
+  // ── 6. Resolve security ID from Dhan instrument master ───────────────────
+  console.log(`\n[6] Resolving securityId for ${SYMBOL}...`);
+  const masterRes = await axios.get('https://images.dhan.co/api-data/api-scrip-master.csv', {
+    responseType: 'text', timeout: 30_000,
+  });
+  let securityId = null;
+  for (const line of masterRes.data.split('\n')) {
+    const cols = line.split(',');
+    // cols[2] = SEM_TRADING_SYMBOL, cols[0] = SEM_SMST_SECURITY_ID, cols[10] = SEM_SEGMENT
+    if (cols[2]?.trim().toUpperCase() === SYMBOL && cols[10]?.trim() === 'NSE_EQ') {
+      securityId = cols[0]?.trim();
+      break;
+    }
+  }
+  if (!securityId) throw new Error(`No securityId found for ${SYMBOL} on NSE_EQ in Dhan master`);
+  console.log(`    ${SYMBOL} → securityId=${securityId}`);
+
+  // ── 7. Place order — LIMIT BUY 1 @ ₹1 (safe, never fills) ───────────────
+  const orderBody = {
+    dhanClientId:      clientId,
+    transactionType:   'BUY',
+    exchangeSegment:   'NSE_EQ',
+    productType:       'INTRADAY',
+    orderType:         'LIMIT',
+    validity:          'DAY',
+    tradingSymbol:     SYMBOL,
+    securityId:        String(securityId),
+    quantity:          1,
+    price:             1,
+    triggerPrice:      0,
+    disclosedQuantity: 0,
+    afterMarketOrder:  false,
+  };
+
+  console.log(`\n[7] Placing order through proxy → ${dhanBase}/orders`);
+  console.log(`    Body: ${JSON.stringify(orderBody)}`);
+
+  const placeRes = await axios.post(`${dhanBase}/orders`, orderBody, {
+    headers: dhanHeaders, httpsAgent: agent, timeout: 15_000, validateStatus: () => true,
+  });
+
+  console.log(`\n    HTTP ${placeRes.status}`);
+  console.log(`    Body: ${JSON.stringify(placeRes.data).slice(0, 400)}`);
+
+  const orderId = placeRes.data?.orderId;
+  if (!orderId) {
+    console.log('\n❌ Order placement FAILED — no orderId returned.');
+    sep();
+    return;
+  }
+  console.log(`\n✅ Order placed! orderId=${orderId}`);
+
+  // ── 8. Cancel immediately ─────────────────────────────────────────────────
+  console.log(`\n[8] Cancelling order ${orderId}...`);
+  const cancelRes = await axios.delete(`${dhanBase}/orders/${orderId}`, {
+    headers: dhanHeaders, httpsAgent: agent, timeout: 15_000, validateStatus: () => true,
+  });
+  console.log(`    HTTP ${cancelRes.status}  ${JSON.stringify(cancelRes.data).slice(0, 200)}`);
+
+  sep();
+  console.log('RESULT: Dhan order placement through assigned proxy WORKS.');
+  sep();
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch((e) => { console.error('\nTEST ERROR:', e.message); process.exit(1); });
