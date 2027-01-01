@@ -23,7 +23,7 @@
 const axios  = require('axios');
 const crypto = require('crypto');
 const admin  = require('firebase-admin');
-const { getProxyAgent, getProxyAgentWithSni, getEgressIp, withProxyFallback, resolveHostForProxy } = require('./ipRouter');
+const { getProxyAgent, getEgressIp, withProxyFallback } = require('./ipRouter');
 
 const DHAN_BASE      = 'https://api.dhan.co/v2';
 const DHAN_HOSTNAME  = 'api.dhan.co';
@@ -150,26 +150,21 @@ function invalidateSession(userId) {
 // Dhan has no login endpoint — the access token IS the bearer token.
 // We validate it by calling /fundlimit. A 401/403 means the token is expired
 // or invalid — caller must prompt the user to regenerate it from the Dhan app.
-// Build Dhan request headers. When dhanBase contains a literal IPv6 address
-// (resolved AAAA), CloudFront needs an explicit Host header to route to the
-// correct origin — without it the request is rejected with HTTP 403.
-function _dhanHeaders(accessToken, dhanBase) {
-  const h = {
+function _dhanHeaders(accessToken) {
+  return {
     'access-token': accessToken,
     'Content-Type': 'application/json',
     'Accept':       'application/json',
   };
-  if (dhanBase !== DHAN_BASE) h['Host'] = DHAN_HOSTNAME;
-  return h;
 }
 
-async function loginWithCreds({ clientId, accessToken }, agent = null, dhanBase = DHAN_BASE) {
+async function loginWithCreds({ clientId, accessToken }, agent = null) {
   if (!clientId || !accessToken) {
     throw new Error('Dhan credentials incomplete — client_id and access_token are required');
   }
   const res = await withProxyFallback(null, agent, (ag) =>
-    axios.get(`${dhanBase}/fundlimit`, {
-      headers: _dhanHeaders(accessToken, dhanBase),
+    axios.get(`${DHAN_BASE}/fundlimit`, {
+      headers: _dhanHeaders(accessToken),
       timeout: 15_000,
       validateStatus: () => true,
       ...(ag && { httpsAgent: ag }),
@@ -196,24 +191,20 @@ async function getSessionForUser(userId, creds) {
   const fp = _credsFingerprint(creds);
   const cached = _sessionCache.get(userId);
   if (cached && Date.now() < cached.expiresAt && cached.credsHash === fp) {
-    return { accessToken: cached.accessToken, clientId: cached.clientId, agent: cached.agent, egressIp: cached.egressIp, dhanBase: cached.dhanBase };
+    return { accessToken: cached.accessToken, clientId: cached.clientId, agent: cached.agent, egressIp: cached.egressIp };
   }
 
   // Resolve egress IP first — needed to pick the right DNS record type
   const egressIp = await getEgressIp(userId, null);
 
-  const resolvedBase = await resolveHostForProxy(DHAN_HOSTNAME, egressIp);
-  const dhanBase = resolvedBase ? `${resolvedBase}/v2` : DHAN_BASE;
-  // When using a literal IPv6 URL, TLS SNI must still carry the real hostname —
-  // without it Dhan's server returns SSL alert 40 (handshake failure).
-  const agent = resolvedBase
-    ? await getProxyAgentWithSni(userId, null, DHAN_HOSTNAME)
-    : await getProxyAgent(userId, null);
+  // Dhan sits behind CloudFront (only A records, no AAAA).
+  // Always use the hostname directly — the proxy handles IPv6 egress itself.
+  const agent = await getProxyAgent(userId, null);
 
   let session;
   try {
     session = await withProxyFallback(userId, agent, (ag) =>
-      loginWithCreds(creds, ag, dhanBase)
+      loginWithCreds(creds, ag)
     );
   } catch (err) {
     if (/invalid or expired/i.test(err.message)) {
@@ -228,14 +219,13 @@ async function getSessionForUser(userId, creds) {
     credsHash:   fp,
     agent,
     egressIp,
-    dhanBase,
     expiresAt:   Date.now() + SESSION_TTL_MS,
   });
 
   console.log(`[Dhan] ✅ Session validated for user ${userId} — client ${creds.clientId}` +
     (egressIp ? ` egressIp=${egressIp}` : '') +
-    (resolvedBase ? ` dhanBase=${dhanBase}` : ''));
-  return { accessToken: session.accessToken, clientId: session.clientId, agent, egressIp, dhanBase };
+    ` base=${DHAN_BASE}`);
+  return { accessToken: session.accessToken, clientId: session.clientId, agent, egressIp };
 }
 
 // ── _mapProduct ───────────────────────────────────────────────────────────────
@@ -281,10 +271,10 @@ async function placeOrderForUser({
     afterMarketOrder:  false,
   };
 
-  console.log(`[Dhan] Placing order for user ${userId}: ${action} ${quantity}x${symbol} securityId=${securityId} egressIp=${sess.egressIp || 'server-default'} base=${sess.dhanBase}`);
+  console.log(`[Dhan] Placing order for user ${userId}: ${action} ${quantity}x${symbol} securityId=${securityId} egressIp=${sess.egressIp || 'server-default'} base=api.dhan.co/v2`);
   const res = await withProxyFallback(userId, sess.agent, (ag) =>
-    axios.post(`${sess.dhanBase}/orders`, body, {
-      headers: _dhanHeaders(sess.accessToken, sess.dhanBase),
+    axios.post(`${DHAN_BASE}/orders`, body, {
+      headers: _dhanHeaders(sess.accessToken),
       timeout: 15_000,
       validateStatus: () => true,
       ...(ag && { httpsAgent: ag }),
@@ -332,8 +322,8 @@ async function placeOrderForUser({
 async function getOrderStatus(orderId, userId, creds) {
   const sess = await getSessionForUser(userId, creds);
   const res = await withProxyFallback(userId, sess.agent, (ag) =>
-    axios.get(`${sess.dhanBase}/orders/${orderId}`, {
-      headers: _dhanHeaders(sess.accessToken, sess.dhanBase),
+    axios.get(`${DHAN_BASE}/orders/${orderId}`, {
+      headers: _dhanHeaders(sess.accessToken),
       timeout: 10_000,
       validateStatus: () => true,
       ...(ag && { httpsAgent: ag }),
